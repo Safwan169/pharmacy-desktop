@@ -1,0 +1,1950 @@
+import { app, BrowserWindow, ipcMain } from 'electron';
+import path from 'node:path';
+import started from 'electron-squirrel-startup';
+import Database from 'better-sqlite3';
+import { randomUUID } from 'node:crypto';
+
+// Handle creating/removing shortcuts on Windows when installing/uninstalling.
+if (started) {
+  app.quit();
+}
+
+let database: Database.Database | null = null;
+
+function openDatabase() {
+  const databasePath = path.join(app.getPath('userData'), 'pharmacy.sqlite');
+  const db = new Database(databasePath);
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+  db.pragma('busy_timeout = 5000');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      id TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sync_state (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      device_uuid TEXT NOT NULL,
+      pull_cursor TEXT,
+      last_sync_at TEXT,
+      account_subject TEXT
+    );
+    CREATE TABLE IF NOT EXISTS products (
+      server_id INTEGER, client_id TEXT PRIMARY KEY, name TEXT NOT NULL,
+      strength TEXT, dosage_form TEXT, is_active INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS variants (
+      server_id INTEGER, client_id TEXT PRIMARY KEY, product_client_id TEXT,
+      name TEXT NOT NULL, barcode TEXT, stock_quantity INTEGER NOT NULL DEFAULT 0,
+      minimum_price_minor INTEGER, mrp_minor INTEGER, is_active INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS variant_units (
+      server_id INTEGER, client_id TEXT PRIMARY KEY, variant_client_id TEXT NOT NULL,
+      name TEXT NOT NULL, qty_in_base INTEGER NOT NULL, price_minor INTEGER,
+      is_sellable INTEGER NOT NULL DEFAULT 1, is_default INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS barcodes (
+      client_id TEXT PRIMARY KEY, server_id INTEGER, code TEXT NOT NULL UNIQUE,
+      variant_client_id TEXT, pairing_status TEXT NOT NULL DEFAULT 'paired'
+    );
+    CREATE TABLE IF NOT EXISTS batches (
+      client_id TEXT PRIMARY KEY, server_id INTEGER, variant_client_id TEXT NOT NULL,
+      batch_no TEXT, expiry_date TEXT, cost_price_minor INTEGER,
+      quantity INTEGER NOT NULL DEFAULT 0, source_receipt TEXT
+    );
+    CREATE TABLE IF NOT EXISTS suppliers (
+      server_id INTEGER, client_id TEXT PRIMARY KEY, name TEXT NOT NULL,
+      phone TEXT, address TEXT, is_active INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE IF NOT EXISTS customers (
+      server_id INTEGER, client_id TEXT PRIMARY KEY, name TEXT NOT NULL,
+      phone TEXT, address TEXT, due_balance_minor INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE IF NOT EXISTS banks (
+      server_id INTEGER, client_id TEXT PRIMARY KEY, name TEXT NOT NULL,
+      is_active INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE IF NOT EXISTS sales (
+      client_id TEXT PRIMARY KEY, server_id INTEGER, invoice_reference TEXT,
+      status TEXT NOT NULL DEFAULT 'local_pending', payment_method TEXT,
+      customer_client_id TEXT, amount_tendered_minor INTEGER,
+      change_minor INTEGER NOT NULL DEFAULT 0, bkash_trx_id TEXT, bank_name TEXT,
+      gross_total_minor INTEGER NOT NULL,
+      discount_minor INTEGER NOT NULL DEFAULT 0, paid_minor INTEGER NOT NULL DEFAULT 0,
+      due_minor INTEGER NOT NULL DEFAULT 0, voided_at TEXT, void_reason TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sale_items (
+      client_id TEXT PRIMARY KEY, sale_client_id TEXT NOT NULL,
+      variant_client_id TEXT NOT NULL, unit_name TEXT NOT NULL,
+      quantity INTEGER NOT NULL, qty_in_base INTEGER NOT NULL,
+      unit_price_minor INTEGER NOT NULL, variant_name_snapshot TEXT,
+      returned_quantity INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS sale_returns (
+      client_id TEXT PRIMARY KEY, sale_client_id TEXT NOT NULL,
+      return_reference TEXT NOT NULL, refund_minor INTEGER NOT NULL,
+      refund_method TEXT NOT NULL, reason TEXT, created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sale_voids (
+      client_id TEXT PRIMARY KEY, sale_client_id TEXT NOT NULL,
+      reason TEXT NOT NULL, refund_paid_minor INTEGER NOT NULL,
+      due_adjusted_minor INTEGER NOT NULL, refund_method TEXT, created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sale_return_items (
+      client_id TEXT PRIMARY KEY, return_client_id TEXT NOT NULL,
+      sale_item_client_id TEXT NOT NULL, quantity INTEGER NOT NULL,
+      base_quantity INTEGER NOT NULL, restock INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS due_payments (
+      client_id TEXT PRIMARY KEY, customer_client_id TEXT NOT NULL,
+      sale_client_id TEXT, amount_minor INTEGER NOT NULL,
+      method TEXT NOT NULL, bkash_trx_id TEXT, receipt_reference TEXT NOT NULL,
+      note TEXT, created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS stock_receipts (
+      client_id TEXT PRIMARY KEY, server_id INTEGER, receipt_reference TEXT,
+      supplier_client_id TEXT, supplier_invoice_no TEXT, received_at TEXT,
+      total_cost_minor INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'local_pending',
+      source_type TEXT NOT NULL DEFAULT 'supplier', source_name TEXT,
+      paid_amount_minor INTEGER NOT NULL DEFAULT 0, paid_method TEXT, note TEXT
+    );
+    CREATE TABLE IF NOT EXISTS stock_receipt_items (
+      client_id TEXT PRIMARY KEY, receipt_client_id TEXT NOT NULL,
+      variant_client_id TEXT NOT NULL, batch_client_id TEXT,
+      unit_name TEXT, quantity INTEGER NOT NULL, base_quantity INTEGER NOT NULL,
+      unit_cost_minor INTEGER NOT NULL, line_cost_minor INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS stock_movements (
+      client_id TEXT PRIMARY KEY, variant_client_id TEXT NOT NULL,
+      batch_client_id TEXT, type TEXT NOT NULL, quantity INTEGER NOT NULL,
+      reference_type TEXT, reference_client_id TEXT, sale_item_client_id TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS held_sales (
+      client_id TEXT PRIMARY KEY, basket_json TEXT NOT NULL, created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS outbox (
+      command_id TEXT PRIMARY KEY, command_type TEXT NOT NULL,
+      command_version INTEGER NOT NULL DEFAULT 1, payload_json TEXT NOT NULL,
+      local_sequence INTEGER NOT NULL, related_entity_uuid TEXT,
+      state TEXT NOT NULL DEFAULT 'queued', attempt_count INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at TEXT, server_response TEXT, error_reason TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sync_inbox (
+      cursor TEXT PRIMARY KEY, event_type TEXT NOT NULL,
+      payload_json TEXT NOT NULL, applied_at TEXT NOT NULL
+    );
+  `);
+
+  const receiptColumns = db
+    .prepare('PRAGMA table_info(stock_receipts)')
+    .all() as Array<{ name: string }>;
+  const salesColumns = db.prepare('PRAGMA table_info(sales)').all() as Array<{
+    name: string;
+  }>;
+  const saleItemColumns = db
+    .prepare('PRAGMA table_info(sale_items)')
+    .all() as Array<{ name: string }>;
+  const movementColumns = db
+    .prepare('PRAGMA table_info(stock_movements)')
+    .all() as Array<{ name: string }>;
+  if (!salesColumns.some((column) => column.name === 'amount_tendered_minor')) {
+    db.exec('ALTER TABLE sales ADD COLUMN amount_tendered_minor INTEGER');
+  }
+  if (!salesColumns.some((column) => column.name === 'change_minor')) {
+    db.exec(
+      'ALTER TABLE sales ADD COLUMN change_minor INTEGER NOT NULL DEFAULT 0',
+    );
+  }
+  if (!salesColumns.some((column) => column.name === 'bkash_trx_id')) {
+    db.exec('ALTER TABLE sales ADD COLUMN bkash_trx_id TEXT');
+  }
+  if (!salesColumns.some((column) => column.name === 'bank_name')) {
+    db.exec('ALTER TABLE sales ADD COLUMN bank_name TEXT');
+  }
+  if (!salesColumns.some((column) => column.name === 'voided_at')) {
+    db.exec('ALTER TABLE sales ADD COLUMN voided_at TEXT');
+  }
+  if (!salesColumns.some((column) => column.name === 'void_reason')) {
+    db.exec('ALTER TABLE sales ADD COLUMN void_reason TEXT');
+  }
+  if (
+    !saleItemColumns.some((column) => column.name === 'variant_name_snapshot')
+  ) {
+    db.exec('ALTER TABLE sale_items ADD COLUMN variant_name_snapshot TEXT');
+  }
+  if (!saleItemColumns.some((column) => column.name === 'returned_quantity')) {
+    db.exec(
+      'ALTER TABLE sale_items ADD COLUMN returned_quantity INTEGER NOT NULL DEFAULT 0',
+    );
+  }
+  if (
+    !movementColumns.some((column) => column.name === 'sale_item_client_id')
+  ) {
+    db.exec('ALTER TABLE stock_movements ADD COLUMN sale_item_client_id TEXT');
+  }
+  if (!receiptColumns.some((column) => column.name === 'source_type')) {
+    db.exec(
+      "ALTER TABLE stock_receipts ADD COLUMN source_type TEXT NOT NULL DEFAULT 'supplier'",
+    );
+  }
+  if (!receiptColumns.some((column) => column.name === 'source_name')) {
+    db.exec('ALTER TABLE stock_receipts ADD COLUMN source_name TEXT');
+  }
+  if (!receiptColumns.some((column) => column.name === 'paid_amount_minor')) {
+    db.exec(
+      'ALTER TABLE stock_receipts ADD COLUMN paid_amount_minor INTEGER NOT NULL DEFAULT 0',
+    );
+  }
+  if (!receiptColumns.some((column) => column.name === 'paid_method')) {
+    db.exec('ALTER TABLE stock_receipts ADD COLUMN paid_method TEXT');
+  }
+  if (!receiptColumns.some((column) => column.name === 'note')) {
+    db.exec('ALTER TABLE stock_receipts ADD COLUMN note TEXT');
+  }
+
+  const syncState = db
+    .prepare('SELECT device_uuid FROM sync_state WHERE id = 1')
+    .get() as { device_uuid: string } | undefined;
+  if (!syncState) {
+    db.prepare('INSERT INTO sync_state (id, device_uuid) VALUES (1, ?)').run(
+      randomUUID(),
+    );
+  }
+
+  const variantCount = db
+    .prepare('SELECT COUNT(*) AS count FROM variants')
+    .get() as { count: number };
+  if (variantCount.count === 0) {
+    const seed = db.transaction(() => {
+      const medicines = [
+        ['Napa Extra', '500mg', 'Tablet'],
+        ['Seclo', '20mg', 'Capsule'],
+        ['Monas', '10mg', 'Tablet'],
+        ['Fexo', '120mg', 'Tablet'],
+        ['ORS Saline', '500ml', 'Bottle'],
+        ['Ace', '125mg', 'Syrup'],
+      ];
+      const productInsert = db.prepare(
+        'INSERT OR IGNORE INTO products (client_id, name, strength, dosage_form, is_active) VALUES (?, ?, ?, ?, 1)',
+      );
+      const variantInsert = db.prepare(
+        'INSERT OR IGNORE INTO variants (client_id, product_client_id, name, barcode, stock_quantity, minimum_price_minor, mrp_minor, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, 1)',
+      );
+      const unitInsert = db.prepare(
+        'INSERT OR IGNORE INTO variant_units (client_id, variant_client_id, name, qty_in_base, price_minor, is_sellable, is_default) VALUES (?, ?, ?, ?, ?, 1, ?)',
+      );
+      medicines.forEach((medicine, index) => {
+        const productId = `seed-product-${index + 1}`;
+        const variantId = `seed-variant-${index + 1}`;
+        productInsert.run(productId, medicine[0], medicine[1], medicine[2]);
+        variantInsert.run(
+          variantId,
+          productId,
+          `${medicine[0]} ${medicine[1]}`,
+          `88000000000${index + 1}`,
+          120,
+          300,
+          500,
+        );
+        unitInsert.run(`${variantId}-piece`, variantId, 'piece', 1, 500, 1);
+        unitInsert.run(`${variantId}-strip`, variantId, 'strip', 10, 4500, 0);
+      });
+    });
+    seed();
+  }
+  return db;
+}
+
+const createWindow = () => {
+  const mainWindow = new BrowserWindow({
+    width: 1280,
+    height: 800,
+    minWidth: 1024,
+    minHeight: 700,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  mainWindow.removeMenu();
+  if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
+    mainWindow.loadURL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
+  } else {
+    mainWindow.loadFile(
+      path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`),
+    );
+  }
+};
+
+// This method will be called when Electron has finished
+// initialization and is ready to create browser windows.
+// Some APIs can only be used after this event occurs.
+app.whenReady().then(() => {
+  database = openDatabase();
+  createWindow();
+
+  // On OS X it's common to re-create a window in the app when the
+  // dock icon is clicked and there are no other windows open.
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
+  });
+});
+
+// Quit when all windows are closed, except on macOS. There, it's common
+// for applications and their menu bar to stay active until the user quits
+// explicitly with Cmd + Q.
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});
+
+app.on('before-quit', () => {
+  database?.close();
+  database = null;
+});
+
+ipcMain.handle('desktop:get-status', () => {
+  if (!database) {
+    throw new Error('Local database is not ready');
+  }
+  const syncState = database
+    .prepare(
+      'SELECT device_uuid, pull_cursor, last_sync_at, account_subject FROM sync_state WHERE id = 1',
+    )
+    .get() as {
+    device_uuid: string;
+    pull_cursor: string | null;
+    last_sync_at: string | null;
+    account_subject: string | null;
+  };
+  const outboxCounts = database
+    .prepare(
+      "SELECT SUM(CASE WHEN state IN ('queued','sending') THEN 1 ELSE 0 END) AS pending, SUM(CASE WHEN state = 'conflict' THEN 1 ELSE 0 END) AS conflicts FROM outbox",
+    )
+    .get() as { pending: number | null; conflicts: number | null };
+  return {
+    databaseReady: true,
+    databasePath: path.join(app.getPath('userData'), 'pharmacy.sqlite'),
+    deviceUuid: syncState.device_uuid,
+    pullCursor: syncState.pull_cursor,
+    lastSyncAt: syncState.last_sync_at,
+    pendingCount: outboxCounts.pending ?? 0,
+    conflictCount: outboxCounts.conflicts ?? 0,
+  };
+});
+
+ipcMain.handle('desktop:search', (_event, query: unknown) => {
+  if (!database) throw new Error('Local database is not ready');
+  const search = typeof query === 'string' ? query.trim() : '';
+  const where = search
+    ? `AND (
+        v.name LIKE ? OR p.name LIKE ? OR v.barcode LIKE ?
+        OR EXISTS (
+          SELECT 1 FROM barcodes b
+          WHERE b.variant_client_id = v.client_id AND b.code LIKE ?
+        )
+      )`
+    : '';
+  const term = `%${search}%`;
+  const params = search ? [term, term, term, term] : [];
+  const rows = database
+    .prepare(`
+    SELECT v.client_id, v.name, v.barcode, v.stock_quantity,
+           v.minimum_price_minor, v.mrp_minor,
+           p.strength, p.dosage_form
+    FROM variants v
+    LEFT JOIN products p ON p.client_id = v.product_client_id
+    WHERE v.is_active = 1 ${where}
+    ORDER BY v.name LIMIT 30
+  `)
+    .all(...params) as Array<Record<string, unknown>>;
+  return rows.map((row) => ({
+    ...row,
+    units: database!
+      .prepare(`
+      SELECT client_id, name, qty_in_base, price_minor, is_sellable, is_default
+      FROM variant_units WHERE variant_client_id = ? AND is_sellable = 1
+      ORDER BY is_default DESC, name
+    `)
+      .all(row.client_id),
+  }));
+});
+
+ipcMain.handle('desktop:list-favourites', () => {
+  if (!database) throw new Error('Local database is not ready');
+  const rows = database
+    .prepare(`
+      WITH favourites AS (
+        SELECT si.variant_client_id, SUM(si.quantity) AS sold
+        FROM sale_items si
+        JOIN sales s ON s.client_id = si.sale_client_id
+        WHERE julianday(s.created_at) >= julianday('now', '-30 days')
+          AND s.status <> 'voided'
+        GROUP BY si.variant_client_id
+        ORDER BY sold DESC
+        LIMIT 18
+      )
+      SELECT v.client_id, v.name, v.barcode, v.stock_quantity,
+             v.minimum_price_minor, v.mrp_minor,
+             p.strength, p.dosage_form
+      FROM favourites f
+      JOIN variants v ON v.client_id = f.variant_client_id
+      LEFT JOIN products p ON p.client_id = v.product_client_id
+      WHERE v.is_active = 1
+        AND v.stock_quantity > 0
+        AND EXISTS (
+          SELECT 1 FROM variant_units u
+          WHERE u.variant_client_id = v.client_id
+            AND u.is_sellable = 1
+            AND u.price_minor IS NOT NULL
+        )
+      ORDER BY f.sold DESC
+    `)
+    .all() as Array<Record<string, unknown>>;
+  return rows.map((row) => ({
+    ...row,
+    units: database!
+      .prepare(`
+        SELECT client_id, name, qty_in_base, price_minor, is_sellable, is_default
+        FROM variant_units
+        WHERE variant_client_id = ? AND is_sellable = 1 AND price_minor IS NOT NULL
+        ORDER BY is_default DESC, name
+      `)
+      .all(row.client_id),
+  }));
+});
+
+ipcMain.handle('desktop:list-banks', () => {
+  if (!database) throw new Error('Local database is not ready');
+  return database
+    .prepare('SELECT name FROM banks WHERE is_active = 1 ORDER BY name')
+    .all() as Array<{ name: string }>;
+});
+
+ipcMain.handle('desktop:search-customers', (_event, query: unknown) => {
+  if (!database) throw new Error('Local database is not ready');
+  const search = typeof query === 'string' ? query.trim() : '';
+  const pattern = `%${search}%`;
+  return database
+    .prepare(`
+      SELECT client_id, name, phone, due_balance_minor
+      FROM customers
+      WHERE is_active = 1 AND (? = '' OR name LIKE ? OR phone LIKE ?)
+      ORDER BY name
+      LIMIT 20
+    `)
+    .all(search, pattern, pattern);
+});
+
+ipcMain.handle('desktop:collect-due', (_event, payload: unknown) => {
+  if (!database) throw new Error('Local database is not ready');
+  const input = payload as {
+    customer_id: string;
+    amount_minor: number;
+    method: 'cash' | 'bkash';
+    bkash_trx_id?: string;
+    note?: string;
+  };
+  if (!input.customer_id) throw new Error('Select a customer');
+  if (!Number.isSafeInteger(input.amount_minor) || input.amount_minor <= 0) {
+    throw new Error('Enter a payment amount greater than zero');
+  }
+  if (input.method !== 'cash' && input.method !== 'bkash') {
+    throw new Error('Choose cash or bKash');
+  }
+  if (input.bkash_trx_id && input.bkash_trx_id.trim().length > 30) {
+    throw new Error('bKash TrxID must be 30 characters or fewer');
+  }
+
+  return database.transaction(() => {
+    const customer = database!
+      .prepare(`
+        SELECT name, due_balance_minor
+        FROM customers
+        WHERE client_id = ? AND is_active = 1
+      `)
+      .get(input.customer_id) as
+      | { name: string; due_balance_minor: number }
+      | undefined;
+    if (!customer) throw new Error('Customer is no longer available');
+    if (input.amount_minor > customer.due_balance_minor) {
+      throw new Error('Payment cannot be more than the customer balance');
+    }
+
+    const update = database!
+      .prepare(`
+        UPDATE customers
+        SET due_balance_minor = due_balance_minor - ?
+        WHERE client_id = ? AND due_balance_minor >= ?
+      `)
+      .run(input.amount_minor, input.customer_id, input.amount_minor);
+    if (update.changes !== 1) {
+      throw new Error('Customer balance changed. Refresh and try again');
+    }
+    const paymentId = randomUUID();
+    const reference = `LOCAL-PAY-${randomUUID().slice(0, 8).toUpperCase()}`;
+    const createdAt = new Date().toISOString();
+    const paymentInsert = database!.prepare(`
+      INSERT INTO due_payments (
+        client_id, customer_client_id, sale_client_id, amount_minor,
+        method, bkash_trx_id, receipt_reference, note, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    let remainingPayment = input.amount_minor;
+    const openSales = database!
+      .prepare(`
+        SELECT client_id, due_minor FROM sales
+        WHERE customer_client_id = ? AND due_minor > 0
+        ORDER BY created_at, client_id
+      `)
+      .all(input.customer_id) as Array<{
+      client_id: string;
+      due_minor: number;
+    }>;
+    for (const sale of openSales) {
+      if (!remainingPayment) break;
+      const applied = Math.min(remainingPayment, sale.due_minor);
+      database!
+        .prepare(
+          'UPDATE sales SET due_minor = due_minor - ? WHERE client_id = ? AND due_minor >= ?',
+        )
+        .run(applied, sale.client_id, applied);
+      paymentInsert.run(
+        randomUUID(),
+        input.customer_id,
+        sale.client_id,
+        applied,
+        input.method,
+        input.method === 'bkash'
+          ? input.bkash_trx_id?.trim().toUpperCase() || null
+          : null,
+        reference,
+        input.note?.trim() || null,
+        createdAt,
+      );
+      remainingPayment -= applied;
+    }
+    if (remainingPayment > 0) {
+      paymentInsert.run(
+        randomUUID(),
+        input.customer_id,
+        null,
+        remainingPayment,
+        input.method,
+        input.method === 'bkash'
+          ? input.bkash_trx_id?.trim().toUpperCase() || null
+          : null,
+        reference,
+        input.note?.trim() || null,
+        createdAt,
+      );
+    }
+    const sequence =
+      (
+        database!
+          .prepare(
+            'SELECT COALESCE(MAX(local_sequence), 0) AS sequence FROM outbox',
+          )
+          .get() as { sequence: number }
+      ).sequence + 1;
+    database!
+      .prepare(`
+        INSERT INTO outbox (
+          command_id, command_type, payload_json, local_sequence,
+          related_entity_uuid, state, created_at
+        ) VALUES (?, 'customer.due_payment', ?, ?, ?, 'queued', ?)
+      `)
+      .run(
+        randomUUID(),
+        JSON.stringify({
+          client_id: paymentId,
+          customer_client_id: input.customer_id,
+          amount_minor: input.amount_minor,
+          method: input.method,
+          bkash_trx_id: input.bkash_trx_id?.trim().toUpperCase() || null,
+          receipt_reference: reference,
+        }),
+        sequence,
+        input.customer_id,
+        createdAt,
+      );
+    return {
+      client_id: paymentId,
+      receipt_reference: reference,
+      customer_name: customer.name,
+      remaining_balance_minor: customer.due_balance_minor - input.amount_minor,
+    };
+  })();
+});
+
+ipcMain.handle('desktop:save-held', (_event, basket: unknown) => {
+  if (!database) throw new Error('Local database is not ready');
+  const id = randomUUID();
+  database
+    .prepare(
+      'INSERT INTO held_sales (client_id, basket_json, created_at) VALUES (?, ?, ?)',
+    )
+    .run(id, JSON.stringify(basket), new Date().toISOString());
+  return { client_id: id };
+});
+
+ipcMain.handle('desktop:list-held', () => {
+  if (!database) throw new Error('Local database is not ready');
+  return database
+    .prepare(
+      'SELECT client_id, basket_json, created_at FROM held_sales ORDER BY created_at DESC',
+    )
+    .all();
+});
+
+ipcMain.handle('desktop:delete-held', (_event, heldId: unknown) => {
+  if (!database) throw new Error('Local database is not ready');
+  if (typeof heldId !== 'string' || !heldId) {
+    throw new Error('Invalid held basket');
+  }
+  const result = database
+    .prepare('DELETE FROM held_sales WHERE client_id = ?')
+    .run(heldId);
+  if (result.changes !== 1) throw new Error('Held basket was not found');
+  return { deleted: true };
+});
+
+ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
+  if (!database) throw new Error('Local database is not ready');
+  const input = payload as {
+    items?: Array<{
+      variant_id: string;
+      unit_id: string;
+      quantity: number;
+      unit_price?: number;
+    }>;
+    payment_method: 'cash' | 'bkash' | 'bank' | 'due';
+    amount_tendered_minor?: number;
+    discount_minor?: number;
+    bkash_trx_id?: string;
+    bank_name?: string;
+    customer_client_id?: string;
+    customer?: { name: string; phone: string };
+    paid_now_minor?: number;
+    paid_now_method?: 'cash' | 'bkash';
+  };
+  if (!input.items?.length) throw new Error('Add at least one medicine');
+  if (!['cash', 'bkash', 'bank', 'due'].includes(input.payment_method)) {
+    throw new Error('Choose a payment method');
+  }
+
+  const transaction = database.transaction(() => {
+    const seenVariants = new Set<string>();
+    const items = input.items!.map((item) => {
+      if (
+        !item.variant_id ||
+        !item.unit_id ||
+        !Number.isSafeInteger(item.quantity) ||
+        item.quantity <= 0
+      ) {
+        throw new Error('Choose a valid medicine and quantity');
+      }
+      if (seenVariants.has(item.variant_id)) {
+        throw new Error('Each medicine can only appear once in the basket');
+      }
+      seenVariants.add(item.variant_id);
+      const unit = database!
+        .prepare(`
+          SELECT u.name AS unit_name, u.qty_in_base, u.price_minor,
+                 u.is_sellable, v.name AS variant_name, v.stock_quantity,
+                 v.minimum_price_minor
+          FROM variant_units u
+          JOIN variants v ON v.client_id = u.variant_client_id
+          WHERE u.client_id = ? AND u.variant_client_id = ?
+            AND u.is_sellable = 1 AND v.is_active = 1
+        `)
+        .get(item.unit_id, item.variant_id) as
+        | {
+            unit_name: string;
+            qty_in_base: number;
+            price_minor: number | null;
+            is_sellable: number;
+            variant_name: string;
+            stock_quantity: number;
+            minimum_price_minor: number | null;
+          }
+        | undefined;
+      if (!unit)
+        throw new Error('Medicine or selling unit is no longer available');
+      if (unit.price_minor === null) {
+        throw new Error(`${unit.variant_name} has no selling price`);
+      }
+      if (
+        item.unit_price !== undefined &&
+        item.unit_price !== unit.price_minor
+      ) {
+        throw new Error(
+          `The price for ${unit.variant_name} changed. Add it again.`,
+        );
+      }
+      return {
+        ...item,
+        unit_name: unit.unit_name,
+        unit_price: unit.price_minor,
+        qty_in_base: unit.qty_in_base,
+        variant_name: unit.variant_name,
+        stock_quantity: unit.stock_quantity,
+        minimum_price_minor: unit.minimum_price_minor,
+      };
+    });
+    const saleId = randomUUID();
+    const sequence =
+      (
+        database!.prepare('SELECT COUNT(*) AS count FROM sales').get() as {
+          count: number;
+        }
+      ).count + 1;
+    const reference = `LOCAL-${randomUUID().slice(0, 4).toUpperCase()}-${String(sequence).padStart(5, '0')}`;
+    const subtotal = items.reduce(
+      (sum, item) => sum + item.quantity * item.unit_price,
+      0,
+    );
+    if (!Number.isSafeInteger(subtotal)) {
+      throw new Error('Sale total is outside the supported range');
+    }
+    const discount = input.discount_minor ?? 0;
+    if (
+      !Number.isSafeInteger(discount) ||
+      discount < 0 ||
+      discount > subtotal
+    ) {
+      throw new Error('Discount must be between zero and the subtotal');
+    }
+    const discountLimit = items.reduce(
+      (sum, item) =>
+        sum +
+        item.quantity *
+          Math.max(
+            0,
+            item.unit_price - (item.minimum_price_minor ?? item.unit_price),
+          ),
+      0,
+    );
+    if (!Number.isSafeInteger(discountLimit)) {
+      throw new Error('Discount limit is outside the supported range');
+    }
+    if (discount > discountLimit) {
+      throw new Error('Discount would put a medicine below its minimum price');
+    }
+    const gross = subtotal - discount;
+    const tendered =
+      input.payment_method === 'cash'
+        ? (input.amount_tendered_minor ?? gross)
+        : null;
+    if (
+      tendered !== null &&
+      (!Number.isSafeInteger(tendered) || tendered < gross)
+    ) {
+      throw new Error('Cash tendered is less than the sale total');
+    }
+
+    let customerId: string | null = null;
+    let customerName: string | null = null;
+    let customerPhone: string | null = null;
+    if (input.payment_method === 'due') {
+      if (input.customer_client_id) {
+        const customer = database!
+          .prepare(`
+            SELECT client_id, name, phone
+            FROM customers
+            WHERE client_id = ? AND is_active = 1 AND phone IS NOT NULL AND trim(phone) != ''
+          `)
+          .get(input.customer_client_id) as
+          | { client_id: string; name: string; phone: string }
+          | undefined;
+        if (!customer) throw new Error('Select a customer with a phone number');
+        customerId = customer.client_id;
+        customerName = customer.name;
+        customerPhone = customer.phone;
+      } else {
+        const name = input.customer?.name.trim();
+        const phone = input.customer?.phone.trim();
+        if (!name || !phone) {
+          throw new Error(
+            'A due sale requires a customer name and phone number',
+          );
+        }
+        const existing = database!
+          .prepare('SELECT client_id, is_active FROM customers WHERE phone = ?')
+          .get(phone) as { client_id: string; is_active: number } | undefined;
+        if (existing?.is_active === 1) {
+          throw new Error(
+            'This phone number already belongs to a customer. Select that customer.',
+          );
+        }
+        if (existing) {
+          throw new Error(
+            'This phone number belongs to an inactive customer. Use another number.',
+          );
+        }
+        customerId = randomUUID();
+        customerName = name;
+        customerPhone = phone;
+        database!
+          .prepare(
+            'INSERT INTO customers (client_id, name, phone, due_balance_minor, is_active) VALUES (?, ?, ?, 0, 1)',
+          )
+          .run(customerId, name, phone);
+        const customerCommandId = randomUUID();
+        const customerSequence =
+          (
+            database!
+              .prepare(
+                'SELECT COALESCE(MAX(local_sequence), 0) AS sequence FROM outbox',
+              )
+              .get() as { sequence: number }
+          ).sequence + 1;
+        database!
+          .prepare(`
+            INSERT INTO outbox (
+              command_id, command_type, payload_json, local_sequence,
+              related_entity_uuid, state, created_at
+            ) VALUES (?, 'customer.create', ?, ?, ?, 'queued', ?)
+          `)
+          .run(
+            customerCommandId,
+            JSON.stringify({ client_id: customerId, name, phone }),
+            customerSequence,
+            customerId,
+            new Date().toISOString(),
+          );
+      }
+    }
+    const paidNow =
+      input.payment_method === 'due' ? (input.paid_now_minor ?? 0) : 0;
+    if (!Number.isSafeInteger(paidNow) || paidNow < 0 || paidNow >= gross) {
+      if (input.payment_method === 'due' && paidNow >= gross) {
+        throw new Error('The amount paid now must be less than the sale total');
+      }
+      throw new Error('Enter a valid amount paid now');
+    }
+    if (
+      input.payment_method === 'due' &&
+      paidNow > 0 &&
+      input.paid_now_method !== 'cash' &&
+      input.paid_now_method !== 'bkash'
+    ) {
+      throw new Error('Choose how the partial payment was received');
+    }
+    if (
+      input.payment_method === 'bkash' &&
+      input.bkash_trx_id &&
+      input.bkash_trx_id.trim().length > 30
+    ) {
+      throw new Error('bKash TrxID must be 30 characters or fewer');
+    }
+    if (input.payment_method === 'bank') {
+      const bankName = input.bank_name?.trim();
+      if (!bankName) throw new Error('Enter or select a bank');
+    }
+    const paid = input.payment_method === 'due' ? paidNow : gross;
+    const due = gross - paid;
+    const change = tendered === null ? 0 : tendered - gross;
+    const now = new Date().toISOString();
+    const today = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Dhaka',
+    }).format(new Date());
+
+    database!
+      .prepare(`
+      INSERT INTO sales (
+        client_id, invoice_reference, status, payment_method,
+        customer_client_id, amount_tendered_minor, change_minor, bkash_trx_id,
+        bank_name, gross_total_minor, discount_minor, paid_minor, due_minor,
+        created_at
+      ) VALUES (?, ?, 'local_pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+      .run(
+        saleId,
+        reference,
+        input.payment_method,
+        customerId,
+        tendered,
+        change,
+        input.payment_method === 'bkash' ||
+          (input.payment_method === 'due' &&
+            input.paid_now_method === 'bkash' &&
+            paidNow > 0)
+          ? input.bkash_trx_id?.trim().toUpperCase() || null
+          : null,
+        input.payment_method === 'bank' ? input.bank_name?.trim() : null,
+        gross,
+        discount,
+        paid,
+        due,
+        now,
+      );
+
+    const itemInsert = database!.prepare(`
+      INSERT INTO sale_items (
+        client_id, sale_client_id, variant_client_id, unit_name,
+        quantity, qty_in_base, unit_price_minor, variant_name_snapshot
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const movementInsert = database!.prepare(`
+      INSERT INTO stock_movements (
+        client_id, variant_client_id, batch_client_id, type, quantity,
+        reference_type, reference_client_id, sale_item_client_id, created_at
+      ) VALUES (?, ?, ?, 'sale', ?, 'sale', ?, ?, ?)
+    `);
+    for (const item of items) {
+      const baseQuantity = item.quantity * item.qty_in_base;
+      if (!Number.isSafeInteger(baseQuantity)) {
+        throw new Error(`Invalid base quantity for ${item.variant_name}`);
+      }
+      const batches = database!
+        .prepare(`
+          SELECT client_id, quantity, expiry_date
+          FROM batches
+          WHERE variant_client_id = ? AND quantity > 0
+          ORDER BY (expiry_date IS NULL), expiry_date, client_id
+        `)
+        .all(item.variant_id) as Array<{
+        client_id: string;
+        quantity: number;
+        expiry_date: string | null;
+      }>;
+      const trackedQuantity = batches.reduce(
+        (sum, batch) => sum + batch.quantity,
+        0,
+      );
+      const untrackedQuantity = Math.max(
+        0,
+        item.stock_quantity - trackedQuantity,
+      );
+      const validBatches = batches.filter(
+        (batch) => !batch.expiry_date || batch.expiry_date >= today,
+      );
+      const availableQuantity =
+        untrackedQuantity +
+        validBatches.reduce((sum, batch) => sum + batch.quantity, 0);
+      if (availableQuantity < baseQuantity) {
+        const expiredOnly = batches.some(
+          (batch) => batch.expiry_date && batch.expiry_date < today,
+        );
+        throw new Error(
+          expiredOnly
+            ? `Only expired stock remains for ${item.variant_name}`
+            : `Insufficient stock for ${item.variant_name}`,
+        );
+      }
+      const saleItemId = randomUUID();
+      itemInsert.run(
+        saleItemId,
+        saleId,
+        item.variant_id,
+        item.unit_name,
+        item.quantity,
+        item.qty_in_base,
+        item.unit_price,
+        item.variant_name,
+      );
+      let remaining = baseQuantity;
+      for (const batch of validBatches) {
+        if (!remaining) break;
+        const quantity = Math.min(batch.quantity, remaining);
+        const update = database!
+          .prepare(
+            'UPDATE batches SET quantity = quantity - ? WHERE client_id = ? AND quantity >= ?',
+          )
+          .run(quantity, batch.client_id, quantity);
+        if (update.changes !== 1) {
+          throw new Error(
+            `Stock changed for ${item.variant_name}; retry checkout`,
+          );
+        }
+        movementInsert.run(
+          randomUUID(),
+          item.variant_id,
+          batch.client_id,
+          -quantity,
+          saleId,
+          saleItemId,
+          now,
+        );
+        remaining -= quantity;
+      }
+      if (remaining > 0) {
+        movementInsert.run(
+          randomUUID(),
+          item.variant_id,
+          null,
+          -remaining,
+          saleId,
+          saleItemId,
+          now,
+        );
+      }
+      const stockUpdate = database!
+        .prepare(
+          'UPDATE variants SET stock_quantity = stock_quantity - ? WHERE client_id = ? AND stock_quantity >= ?',
+        )
+        .run(baseQuantity, item.variant_id, baseQuantity);
+      if (stockUpdate.changes !== 1) {
+        throw new Error(
+          `Stock changed for ${item.variant_name}; retry checkout`,
+        );
+      }
+    }
+
+    if (customerId && due > 0) {
+      database!
+        .prepare(
+          'UPDATE customers SET due_balance_minor = due_balance_minor + ? WHERE client_id = ?',
+        )
+        .run(due, customerId);
+    }
+    if (customerId && paidNow > 0) {
+      database!
+        .prepare(`
+          INSERT INTO due_payments (
+            client_id, customer_client_id, sale_client_id, amount_minor,
+            method, bkash_trx_id, receipt_reference, note, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          randomUUID(),
+          customerId,
+          saleId,
+          paidNow,
+          input.paid_now_method,
+          input.paid_now_method === 'bkash'
+            ? input.bkash_trx_id?.trim().toUpperCase() || null
+            : null,
+          `LOCAL-PAY-${randomUUID().slice(0, 8).toUpperCase()}`,
+          'Partial payment at checkout',
+          now,
+        );
+    }
+
+    let nextSequence =
+      (
+        database!
+          .prepare(
+            'SELECT COALESCE(MAX(local_sequence), 0) AS sequence FROM outbox',
+          )
+          .get() as { sequence: number }
+      ).sequence + 1;
+    const normalizedPayload = {
+      ...input,
+      items: items.map((item) => ({
+        variant_id: item.variant_id,
+        unit_id: item.unit_id,
+        unit_name: item.unit_name,
+        quantity: item.quantity,
+        unit_price: item.unit_price,
+        qty_in_base: item.qty_in_base,
+      })),
+      customer_client_id: customerId,
+      discount_minor: discount,
+      payment_method: input.payment_method,
+    };
+    database!
+      .prepare(`
+      INSERT INTO outbox (
+        command_id, command_type, payload_json, local_sequence,
+        related_entity_uuid, state, created_at
+      ) VALUES (?, 'sale.checkout', ?, ?, ?, 'queued', ?)
+    `)
+      .run(
+        randomUUID(),
+        JSON.stringify(normalizedPayload),
+        nextSequence,
+        saleId,
+        now,
+      );
+
+    return {
+      client_id: saleId,
+      invoice_reference: reference,
+      total: gross,
+      paid,
+      due,
+      change,
+      payment_method: input.payment_method,
+      customer_name: customerName,
+      customer_phone: customerPhone,
+      amount_tendered: tendered,
+    };
+  });
+  return transaction();
+});
+
+ipcMain.handle('desktop:return-sale', (_event, payload: unknown) => {
+  if (!database) throw new Error('Local database is not ready');
+  const input = payload as {
+    sale_id: string;
+    items: Array<{
+      sale_item_id: string;
+      quantity: number;
+      restock: boolean;
+    }>;
+    refund_method: 'cash' | 'bkash' | 'due_adjust';
+    reason?: string;
+  };
+  if (!input.sale_id || !input.items?.length) {
+    throw new Error('Select at least one sale item to return');
+  }
+  if (!['cash', 'bkash', 'due_adjust'].includes(input.refund_method)) {
+    throw new Error('Choose a valid refund method');
+  }
+
+  return database.transaction(() => {
+    const sale = database!
+      .prepare(`
+        SELECT client_id, status, gross_total_minor, discount_minor,
+               paid_minor, due_minor, customer_client_id
+        FROM sales WHERE client_id = ?
+      `)
+      .get(input.sale_id) as
+      | {
+          client_id: string;
+          status: string;
+          gross_total_minor: number;
+          discount_minor: number;
+          paid_minor: number;
+          due_minor: number;
+          customer_client_id: string | null;
+        }
+      | undefined;
+    if (!sale) throw new Error('Sale was not found');
+    if (sale.status === 'voided' || sale.status === 'returned') {
+      throw new Error('This sale cannot be returned again');
+    }
+
+    const seenItems = new Set<string>();
+    const returnLines = input.items.map((line) => {
+      if (
+        !line.sale_item_id ||
+        !Number.isSafeInteger(line.quantity) ||
+        line.quantity <= 0 ||
+        typeof line.restock !== 'boolean'
+      ) {
+        throw new Error('Enter a valid return quantity');
+      }
+      if (seenItems.has(line.sale_item_id)) {
+        throw new Error('A sale item can only be returned once per request');
+      }
+      seenItems.add(line.sale_item_id);
+      const item = database!
+        .prepare(`
+          SELECT client_id, variant_client_id, variant_name_snapshot,
+                 unit_name, quantity, qty_in_base, unit_price_minor,
+                 returned_quantity
+          FROM sale_items
+          WHERE client_id = ? AND sale_client_id = ?
+        `)
+        .get(line.sale_item_id, input.sale_id) as
+        | {
+            client_id: string;
+            variant_client_id: string;
+            variant_name_snapshot: string | null;
+            unit_name: string;
+            quantity: number;
+            qty_in_base: number;
+            unit_price_minor: number;
+            returned_quantity: number;
+          }
+        | undefined;
+      if (!item) throw new Error('A selected item is not on this sale');
+      if (line.quantity > item.quantity - item.returned_quantity) {
+        throw new Error(
+          `Only ${item.quantity - item.returned_quantity} ${item.unit_name} can still be returned`,
+        );
+      }
+      const lineValue = item.unit_price_minor * line.quantity;
+      const baseQuantity = line.quantity * item.qty_in_base;
+      if (
+        !Number.isSafeInteger(lineValue) ||
+        !Number.isSafeInteger(baseQuantity)
+      ) {
+        throw new Error('Return quantity is outside the supported range');
+      }
+      const saleSubtotal = sale.gross_total_minor + sale.discount_minor;
+      const refund =
+        saleSubtotal > 0
+          ? Math.round((lineValue * sale.gross_total_minor) / saleSubtotal)
+          : 0;
+      return {
+        ...line,
+        item,
+        baseQuantity,
+        refund,
+      };
+    });
+    const refundTotal = returnLines.reduce((sum, line) => sum + line.refund, 0);
+    if (!Number.isSafeInteger(refundTotal)) {
+      throw new Error('Refund total is outside the supported range');
+    }
+
+    if (input.refund_method === 'due_adjust') {
+      if (!sale.customer_client_id || sale.due_minor < refundTotal) {
+        throw new Error('The sale does not have enough customer due to adjust');
+      }
+      const customerUpdate = database!
+        .prepare(`
+          UPDATE customers
+          SET due_balance_minor = due_balance_minor - ?
+          WHERE client_id = ? AND due_balance_minor >= ?
+        `)
+        .run(refundTotal, sale.customer_client_id, refundTotal);
+      if (customerUpdate.changes !== 1) {
+        throw new Error('Customer due balance changed. Refresh and retry');
+      }
+      database!
+        .prepare(
+          'UPDATE sales SET due_minor = due_minor - ? WHERE client_id = ?',
+        )
+        .run(refundTotal, sale.client_id);
+    } else {
+      const previouslyRefunded = (
+        database!
+          .prepare(`
+            SELECT COALESCE(SUM(refund_minor), 0) AS total
+            FROM sale_returns
+            WHERE sale_client_id = ? AND refund_method IN ('cash', 'bkash')
+          `)
+          .get(sale.client_id) as { total: number }
+      ).total;
+      if (refundTotal > sale.paid_minor - previouslyRefunded) {
+        throw new Error('Refund exceeds the amount paid for this sale');
+      }
+    }
+
+    const returnId = randomUUID();
+    const reference = `LOCAL-RET-${randomUUID().slice(0, 8).toUpperCase()}`;
+    const createdAt = new Date().toISOString();
+    database!
+      .prepare(`
+        INSERT INTO sale_returns (
+          client_id, sale_client_id, return_reference, refund_minor,
+          refund_method, reason, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        returnId,
+        sale.client_id,
+        reference,
+        refundTotal,
+        input.refund_method,
+        input.reason?.trim() || null,
+        createdAt,
+      );
+
+    const movementInsert = database!.prepare(`
+      INSERT INTO stock_movements (
+        client_id, variant_client_id, batch_client_id, type, quantity,
+        reference_type, reference_client_id, sale_item_client_id, created_at
+      ) VALUES (?, ?, ?, 'sale_return', ?, 'return', ?, ?, ?)
+    `);
+    for (const line of returnLines) {
+      database!
+        .prepare(`
+          INSERT INTO sale_return_items (
+            client_id, return_client_id, sale_item_client_id, quantity,
+            base_quantity, restock
+          ) VALUES (?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          randomUUID(),
+          returnId,
+          line.item.client_id,
+          line.quantity,
+          line.baseQuantity,
+          line.restock ? 1 : 0,
+        );
+      database!
+        .prepare(`
+          UPDATE sale_items
+          SET returned_quantity = returned_quantity + ?
+          WHERE client_id = ? AND returned_quantity + ? <= quantity
+        `)
+        .run(line.quantity, line.item.client_id, line.quantity);
+
+      if (!line.restock) continue;
+      const soldBatches = database!
+        .prepare(`
+          SELECT batch_client_id, -SUM(quantity) AS sold_quantity
+          FROM stock_movements
+          WHERE sale_item_client_id = ? AND type = 'sale'
+          GROUP BY batch_client_id
+          ORDER BY (batch_client_id IS NULL), batch_client_id
+        `)
+        .all(line.item.client_id) as Array<{
+        batch_client_id: string | null;
+        sold_quantity: number;
+      }>;
+      const priorReturns = database!
+        .prepare(`
+          SELECT batch_client_id, SUM(quantity) AS returned_quantity
+          FROM stock_movements
+          WHERE sale_item_client_id = ? AND type = 'sale_return'
+          GROUP BY batch_client_id
+        `)
+        .all(line.item.client_id) as Array<{
+        batch_client_id: string | null;
+        returned_quantity: number;
+      }>;
+      const returnedByBatch = new Map(
+        priorReturns.map((row) => [row.batch_client_id, row.returned_quantity]),
+      );
+      let remaining = line.baseQuantity;
+      for (const batch of soldBatches) {
+        if (!remaining) break;
+        const available =
+          batch.sold_quantity -
+          (returnedByBatch.get(batch.batch_client_id) ?? 0);
+        if (available <= 0) continue;
+        const quantity = Math.min(available, remaining);
+        if (batch.batch_client_id) {
+          const batchUpdate = database!
+            .prepare(
+              'UPDATE batches SET quantity = quantity + ? WHERE client_id = ?',
+            )
+            .run(quantity, batch.batch_client_id);
+          if (batchUpdate.changes !== 1) {
+            throw new Error('The original stock batch is no longer available');
+          }
+        }
+        movementInsert.run(
+          randomUUID(),
+          line.item.variant_client_id,
+          batch.batch_client_id,
+          quantity,
+          returnId,
+          line.item.client_id,
+          createdAt,
+        );
+        remaining -= quantity;
+      }
+      if (remaining > 0) {
+        movementInsert.run(
+          randomUUID(),
+          line.item.variant_client_id,
+          null,
+          remaining,
+          returnId,
+          line.item.client_id,
+          createdAt,
+        );
+      }
+      database!
+        .prepare(
+          'UPDATE variants SET stock_quantity = stock_quantity + ? WHERE client_id = ?',
+        )
+        .run(line.baseQuantity, line.item.variant_client_id);
+    }
+
+    const returnTotals = database!
+      .prepare(`
+        SELECT SUM(returned_quantity) AS returned
+        FROM sale_items WHERE sale_client_id = ?
+      `)
+      .get(sale.client_id) as { returned: number | null };
+    const totalQuantities = database!
+      .prepare(
+        'SELECT SUM(quantity) AS total FROM sale_items WHERE sale_client_id = ?',
+      )
+      .get(sale.client_id) as { total: number | null };
+    const newStatus =
+      returnTotals.returned === totalQuantities.total
+        ? 'returned'
+        : 'partial_return';
+    database!
+      .prepare('UPDATE sales SET status = ? WHERE client_id = ?')
+      .run(newStatus, sale.client_id);
+    const sequence =
+      (
+        database!
+          .prepare(
+            'SELECT COALESCE(MAX(local_sequence), 0) AS sequence FROM outbox',
+          )
+          .get() as { sequence: number }
+      ).sequence + 1;
+    database!
+      .prepare(`
+        INSERT INTO outbox (
+          command_id, command_type, payload_json, local_sequence,
+          related_entity_uuid, state, created_at
+        ) VALUES (?, 'sale.return', ?, ?, ?, 'queued', ?)
+      `)
+      .run(
+        randomUUID(),
+        JSON.stringify({
+          client_id: returnId,
+          sale_client_id: sale.client_id,
+          items: returnLines.map((line) => ({
+            sale_item_id: line.item.client_id,
+            quantity: line.quantity,
+            restock: line.restock,
+          })),
+          refund_method: input.refund_method,
+          reason: input.reason?.trim() || null,
+        }),
+        sequence,
+        sale.client_id,
+        createdAt,
+      );
+    return {
+      client_id: returnId,
+      return_reference: reference,
+      refund_minor: refundTotal,
+      status: newStatus,
+    };
+  })();
+});
+
+ipcMain.handle('desktop:void-sale', (_event, payload: unknown) => {
+  if (!database) throw new Error('Local database is not ready');
+  const input = payload as {
+    sale_id: string;
+    reason: string;
+    refund_method?: 'cash' | 'bkash';
+  };
+  const reason = input.reason?.trim();
+  if (!input.sale_id || !reason) {
+    throw new Error('Enter a reason before voiding the sale');
+  }
+  if (
+    input.refund_method !== undefined &&
+    input.refund_method !== 'cash' &&
+    input.refund_method !== 'bkash'
+  ) {
+    throw new Error('Choose a valid refund method');
+  }
+
+  return database.transaction(() => {
+    const sale = database!
+      .prepare(`
+        SELECT client_id, status, created_at, paid_minor, due_minor,
+               customer_client_id
+        FROM sales WHERE client_id = ?
+      `)
+      .get(input.sale_id) as
+      | {
+          client_id: string;
+          status: string;
+          created_at: string;
+          paid_minor: number;
+          due_minor: number;
+          customer_client_id: string | null;
+        }
+      | undefined;
+    if (!sale) throw new Error('Sale was not found');
+    const today = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Dhaka',
+    }).format(new Date());
+    const saleDay = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Dhaka',
+    }).format(new Date(sale.created_at));
+    if (saleDay !== today) {
+      throw new Error('Only sales from today can be voided');
+    }
+    if (sale.status === 'voided' || sale.status === 'returned') {
+      throw new Error('This sale can no longer be voided');
+    }
+    const hasReturns = database!
+      .prepare('SELECT 1 FROM sale_returns WHERE sale_client_id = ? LIMIT 1')
+      .get(sale.client_id);
+    if (hasReturns) throw new Error('A sale with returns cannot be voided');
+    const items = database!
+      .prepare(`
+        SELECT client_id, variant_client_id, quantity, qty_in_base
+        FROM sale_items WHERE sale_client_id = ?
+      `)
+      .all(sale.client_id) as Array<{
+      client_id: string;
+      variant_client_id: string;
+      quantity: number;
+      qty_in_base: number;
+    }>;
+    if (!items.length) throw new Error('The sale has no items to restore');
+    if (sale.paid_minor > 0 && !input.refund_method) {
+      throw new Error('Choose how the paid amount will be refunded');
+    }
+    if (sale.due_minor > 0) {
+      if (!sale.customer_client_id) {
+        throw new Error('The sale has no customer to adjust the due balance');
+      }
+      const customerUpdate = database!
+        .prepare(`
+          UPDATE customers
+          SET due_balance_minor = due_balance_minor - ?
+          WHERE client_id = ? AND due_balance_minor >= ?
+        `)
+        .run(sale.due_minor, sale.customer_client_id, sale.due_minor);
+      if (customerUpdate.changes !== 1) {
+        throw new Error('Customer due balance changed. Refresh and retry');
+      }
+    }
+
+    const voidId = randomUUID();
+    const reference = `LOCAL-VOID-${randomUUID().slice(0, 8).toUpperCase()}`;
+    const voidedAt = new Date().toISOString();
+    const movementInsert = database!.prepare(`
+      INSERT INTO stock_movements (
+        client_id, variant_client_id, batch_client_id, type, quantity,
+        reference_type, reference_client_id, sale_item_client_id, created_at
+      ) VALUES (?, ?, ?, 'sale_return', ?, 'void', ?, ?, ?)
+    `);
+    for (const item of items) {
+      const baseQuantity = item.quantity * item.qty_in_base;
+      if (!Number.isSafeInteger(baseQuantity)) {
+        throw new Error('Sale quantity is outside the supported range');
+      }
+      const soldBatches = database!
+        .prepare(`
+          SELECT batch_client_id, -SUM(quantity) AS sold_quantity
+          FROM stock_movements
+          WHERE sale_item_client_id = ? AND type = 'sale'
+          GROUP BY batch_client_id
+          ORDER BY (batch_client_id IS NULL), batch_client_id
+        `)
+        .all(item.client_id) as Array<{
+        batch_client_id: string | null;
+        sold_quantity: number;
+      }>;
+      let restored = 0;
+      for (const batch of soldBatches) {
+        const quantity = Math.min(batch.sold_quantity, baseQuantity - restored);
+        if (quantity <= 0) continue;
+        if (batch.batch_client_id) {
+          const batchUpdate = database!
+            .prepare(
+              'UPDATE batches SET quantity = quantity + ? WHERE client_id = ?',
+            )
+            .run(quantity, batch.batch_client_id);
+          if (batchUpdate.changes !== 1) {
+            throw new Error('An original stock batch is no longer available');
+          }
+        }
+        movementInsert.run(
+          randomUUID(),
+          item.variant_client_id,
+          batch.batch_client_id,
+          quantity,
+          voidId,
+          item.client_id,
+          voidedAt,
+        );
+        restored += quantity;
+      }
+      if (restored < baseQuantity) {
+        const untracked = baseQuantity - restored;
+        movementInsert.run(
+          randomUUID(),
+          item.variant_client_id,
+          null,
+          untracked,
+          voidId,
+          item.client_id,
+          voidedAt,
+        );
+      }
+      database!
+        .prepare(
+          'UPDATE variants SET stock_quantity = stock_quantity + ? WHERE client_id = ?',
+        )
+        .run(baseQuantity, item.variant_client_id);
+      database!
+        .prepare(
+          'UPDATE sale_items SET returned_quantity = quantity WHERE client_id = ?',
+        )
+        .run(item.client_id);
+    }
+
+    database!
+      .prepare(`
+        UPDATE sales
+        SET status = 'voided', voided_at = ?, void_reason = ?, due_minor = 0
+        WHERE client_id = ?
+      `)
+      .run(voidedAt, reason, sale.client_id);
+    database!
+      .prepare(`
+        INSERT INTO sale_voids (
+          client_id, sale_client_id, reason, refund_paid_minor,
+          due_adjusted_minor, refund_method, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        voidId,
+        sale.client_id,
+        reason,
+        sale.paid_minor,
+        sale.due_minor,
+        input.refund_method ?? null,
+        voidedAt,
+      );
+    const sequence =
+      (
+        database!
+          .prepare(
+            'SELECT COALESCE(MAX(local_sequence), 0) AS sequence FROM outbox',
+          )
+          .get() as { sequence: number }
+      ).sequence + 1;
+    database!
+      .prepare(`
+        INSERT INTO outbox (
+          command_id, command_type, payload_json, local_sequence,
+          related_entity_uuid, state, created_at
+        ) VALUES (?, 'sale.void', ?, ?, ?, 'queued', ?)
+      `)
+      .run(
+        randomUUID(),
+        JSON.stringify({
+          client_id: voidId,
+          sale_client_id: sale.client_id,
+          reason,
+          refund_paid_minor: sale.paid_minor,
+          due_adjusted_minor: sale.due_minor,
+          refund_method: input.refund_method ?? null,
+        }),
+        sequence,
+        sale.client_id,
+        voidedAt,
+      );
+    return {
+      client_id: voidId,
+      void_reference: reference,
+      refund_paid_minor: sale.paid_minor,
+      due_adjusted_minor: sale.due_minor,
+    };
+  })();
+});
+
+ipcMain.handle('desktop:list-sales', () => {
+  if (!database) throw new Error('Local database is not ready');
+  return database
+    .prepare(`
+    SELECT s.*, c.name AS customer_name, c.phone AS customer_phone,
+           COUNT(si.client_id) AS item_count
+    FROM sales s
+    LEFT JOIN sale_items si ON si.sale_client_id = s.client_id
+    LEFT JOIN customers c ON c.client_id = s.customer_client_id
+    GROUP BY s.client_id
+    ORDER BY s.created_at DESC
+  `)
+    .all();
+});
+
+ipcMain.handle('desktop:list-suppliers', () => {
+  if (!database) throw new Error('Local database is not ready');
+  return database
+    .prepare(
+      'SELECT client_id, name FROM suppliers WHERE is_active = 1 ORDER BY name',
+    )
+    .all();
+});
+
+ipcMain.handle('desktop:get-sale', (_event, saleId: unknown) => {
+  if (!database) throw new Error('Local database is not ready');
+  if (typeof saleId !== 'string') throw new Error('Invalid sale');
+  const sale = database
+    .prepare(`
+      SELECT s.*, c.name AS customer_name, c.phone AS customer_phone,
+             c.due_balance_minor AS customer_due_balance_minor
+      FROM sales s
+      LEFT JOIN customers c ON c.client_id = s.customer_client_id
+      WHERE s.client_id = ?
+    `)
+    .get(saleId);
+  if (!sale) throw new Error('Sale not found');
+  const items = database
+    .prepare(`
+    SELECT si.*, COALESCE(si.variant_name_snapshot, v.name) AS variant_name
+    FROM sale_items si
+    LEFT JOIN variants v ON v.client_id = si.variant_client_id
+    WHERE si.sale_client_id = ?
+  `)
+    .all(saleId);
+  const returns = database
+    .prepare(`
+    SELECT client_id, return_reference, refund_minor, refund_method,
+           reason, created_at
+    FROM sale_returns
+    WHERE sale_client_id = ?
+    ORDER BY created_at DESC
+  `)
+    .all(saleId);
+  const voidRecord = database
+    .prepare(`
+    SELECT client_id, reason, refund_paid_minor, due_adjusted_minor,
+           refund_method, created_at
+    FROM sale_voids
+    WHERE sale_client_id = ?
+  `)
+    .get(saleId);
+  return { sale, items, returns, void_record: voidRecord ?? null };
+});
+
+ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
+  if (!database) throw new Error('Local database is not ready');
+  const input = payload as {
+    source_type?: 'supplier' | 'borrow' | 'uncounted_old';
+    source_name?: string;
+    supplier_invoice_no?: string;
+    supplier_name?: string;
+    invoice_no?: string;
+    received_at?: string;
+    note?: string;
+    paid_amount?: number;
+    paid_method?: 'cash' | 'bkash';
+    items: Array<{
+      variant_id: string;
+      name: string;
+      unit_name: string;
+      quantity: number;
+      qty_in_base: number;
+      unit_cost: number;
+      batch_no?: string;
+      expiry_date?: string;
+      sell_prices?: Array<{ unit_id: string; price_minor: number }>;
+      minimum_price_minor?: number | null;
+      mrp_minor?: number | null;
+    }>;
+  };
+  if (!input.items?.length) throw new Error('Add at least one stock line');
+  const sourceType = input.source_type ?? 'supplier';
+  if (
+    sourceType !== 'supplier' &&
+    sourceType !== 'borrow' &&
+    sourceType !== 'uncounted_old'
+  ) {
+    throw new Error('Invalid stock source');
+  }
+  const supplierName = input.supplier_name?.trim();
+  const sourceName = input.source_name?.trim() || supplierName || null;
+  if (sourceType === 'borrow' && !sourceName) {
+    throw new Error('Enter the name of the store that lent this stock');
+  }
+
+  return database.transaction(() => {
+    const receiptId = randomUUID();
+    let supplierId: string | null = null;
+    if (sourceType === 'supplier' && supplierName) {
+      const existingSupplier = database!
+        .prepare('SELECT client_id FROM suppliers WHERE lower(name) = lower(?)')
+        .get(supplierName) as { client_id: string } | undefined;
+      supplierId = existingSupplier?.client_id ?? randomUUID();
+      if (!existingSupplier) {
+        database!
+          .prepare('INSERT INTO suppliers (client_id, name) VALUES (?, ?)')
+          .run(supplierId, supplierName);
+      }
+    }
+    const count =
+      (
+        database!
+          .prepare('SELECT COUNT(*) AS count FROM stock_receipts')
+          .get() as { count: number }
+      ).count + 1;
+    const receivedDate =
+      input.received_at ?? new Date().toISOString().slice(0, 10);
+    const reference = `GRN-${receivedDate.replaceAll('-', '')}-${String(count).padStart(4, '0')}`;
+    const total = input.items.reduce(
+      (sum, item) => sum + item.quantity * item.unit_cost,
+      0,
+    );
+    const paidAmount =
+      input.paid_amount === undefined ? 0 : Math.round(input.paid_amount * 100);
+    if (
+      !Number.isSafeInteger(paidAmount) ||
+      paidAmount < 0 ||
+      paidAmount > total
+    ) {
+      throw new Error('Paid amount must be between zero and the receipt total');
+    }
+    if (paidAmount < total && sourceType === 'supplier' && !supplierId) {
+      throw new Error('Select a supplier when leaving an amount on account');
+    }
+    database!
+      .prepare(`
+      INSERT INTO stock_receipts (
+        client_id, receipt_reference, supplier_client_id, supplier_invoice_no,
+        received_at, total_cost_minor, status, source_type, source_name,
+        paid_amount_minor, paid_method, note
+      ) VALUES (?, ?, ?, ?, ?, ?, 'local_pending', ?, ?, ?, ?, ?)
+    `)
+      .run(
+        receiptId,
+        reference,
+        supplierId,
+        input.supplier_invoice_no ?? input.invoice_no ?? null,
+        receivedDate,
+        total,
+        sourceType,
+        sourceName,
+        paidAmount,
+        input.paid_method ?? null,
+        input.note?.trim() || null,
+      );
+
+    for (const item of input.items) {
+      if (
+        !Number.isSafeInteger(item.quantity) ||
+        item.quantity <= 0 ||
+        !Number.isSafeInteger(item.qty_in_base) ||
+        item.qty_in_base <= 0 ||
+        !Number.isSafeInteger(item.unit_cost) ||
+        item.unit_cost < 0
+      ) {
+        throw new Error(`Invalid quantity or cost for ${item.name}`);
+      }
+      if (
+        item.expiry_date &&
+        item.expiry_date < new Date().toISOString().slice(0, 10)
+      ) {
+        throw new Error(`Expiry is in the past for ${item.name}`);
+      }
+      if (
+        item.minimum_price_minor !== undefined &&
+        item.minimum_price_minor !== null &&
+        (!Number.isSafeInteger(item.minimum_price_minor) ||
+          item.minimum_price_minor < 0)
+      ) {
+        throw new Error(`Invalid minimum price for ${item.name}`);
+      }
+      if (
+        item.mrp_minor !== undefined &&
+        item.mrp_minor !== null &&
+        (!Number.isSafeInteger(item.mrp_minor) || item.mrp_minor < 0)
+      ) {
+        throw new Error(`Invalid MRP for ${item.name}`);
+      }
+      for (const price of item.sell_prices ?? []) {
+        if (
+          !price.unit_id ||
+          !Number.isSafeInteger(price.price_minor) ||
+          price.price_minor < 0
+        ) {
+          throw new Error(`Invalid selling price for ${item.name}`);
+        }
+      }
+      const baseQuantity = item.quantity * item.qty_in_base;
+      if (!Number.isSafeInteger(baseQuantity)) {
+        throw new Error(`Invalid base quantity for ${item.name}`);
+      }
+      const batchId = randomUUID();
+      database!
+        .prepare(`
+        INSERT INTO batches (
+          client_id, variant_client_id, batch_no, expiry_date,
+          cost_price_minor, quantity, source_receipt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `)
+        .run(
+          batchId,
+          item.variant_id,
+          item.batch_no ?? null,
+          item.expiry_date ?? null,
+          Math.round(item.unit_cost / item.qty_in_base),
+          baseQuantity,
+          receiptId,
+        );
+      database!
+        .prepare(
+          'UPDATE variants SET stock_quantity = stock_quantity + ? WHERE client_id = ?',
+        )
+        .run(baseQuantity, item.variant_id);
+      for (const price of item.sell_prices ?? []) {
+        const update = database!
+          .prepare(
+            'UPDATE variant_units SET price_minor = ? WHERE client_id = ? AND variant_client_id = ?',
+          )
+          .run(price.price_minor, price.unit_id, item.variant_id);
+        if (update.changes !== 1) {
+          throw new Error(
+            `Could not update the selling price for ${item.name}`,
+          );
+        }
+      }
+      if (item.minimum_price_minor !== undefined) {
+        database!
+          .prepare(
+            'UPDATE variants SET minimum_price_minor = ? WHERE client_id = ?',
+          )
+          .run(item.minimum_price_minor, item.variant_id);
+      }
+      if (item.mrp_minor !== undefined) {
+        database!
+          .prepare('UPDATE variants SET mrp_minor = ? WHERE client_id = ?')
+          .run(item.mrp_minor, item.variant_id);
+      }
+      database!
+        .prepare(`
+        INSERT INTO stock_receipt_items (
+          client_id, receipt_client_id, variant_client_id, batch_client_id,
+          unit_name, quantity, base_quantity, unit_cost_minor, line_cost_minor
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+        .run(
+          randomUUID(),
+          receiptId,
+          item.variant_id,
+          batchId,
+          item.unit_name,
+          item.quantity,
+          baseQuantity,
+          item.unit_cost,
+          item.quantity * item.unit_cost,
+        );
+      database!
+        .prepare(`
+        INSERT INTO stock_movements (
+          client_id, variant_client_id, batch_client_id, type, quantity,
+          reference_type, reference_client_id, created_at
+        ) VALUES (?, ?, ?, 'stock_in', ?, 'receipt', ?, ?)
+      `)
+        .run(
+          randomUUID(),
+          item.variant_id,
+          batchId,
+          baseQuantity,
+          receiptId,
+          new Date().toISOString(),
+        );
+    }
+
+    const nextSequence =
+      (
+        database!
+          .prepare(
+            'SELECT COALESCE(MAX(local_sequence), 0) AS sequence FROM outbox',
+          )
+          .get() as { sequence: number }
+      ).sequence + 1;
+    database!
+      .prepare(`
+      INSERT INTO outbox (
+        command_id, command_type, payload_json, local_sequence,
+        related_entity_uuid, state, created_at
+      ) VALUES (?, 'stock.receipt', ?, ?, ?, 'queued', ?)
+    `)
+      .run(
+        randomUUID(),
+        JSON.stringify(input),
+        nextSequence,
+        receiptId,
+        new Date().toISOString(),
+      );
+    return { client_id: receiptId, receipt_reference: reference, total };
+  })();
+});
