@@ -451,12 +451,21 @@ label input:focus {
   background: #f9fbfa;
 }
 .medicine-main {
+  width: 100%;
+  min-width: 0;
   display: flex;
   align-items: center;
   border: 0;
   padding: 0;
   background: transparent;
   text-align: left;
+}
+.medicine-main:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+.medicine-main:not(:disabled):hover strong {
+  color: var(--primary);
 }
 .medicine-main strong,
 .medicine-main small {

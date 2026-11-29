@@ -887,69 +887,89 @@ function Counter() {
           <div className="medicine-list">
             {query.trim() ? (
               <>
-                {medicines.map((medicine) => (
-                  <article
-                    className={`medicine-row${medicine.stock_quantity <= 0 ? ' unavailable' : ''}${selectedMedicineId === medicine.client_id ? ' selected' : ''}`}
-                    data-selected={selectedMedicineId === medicine.client_id}
-                    key={medicine.client_id}
-                  >
-                    <div className="medicine-main">
-                      <div>
-                        <strong>{medicine.name}</strong>
-                        <small>
-                          {medicine.dosage_form} · {medicine.strength}
-                        </small>
-                      </div>
-                      <span
-                        className={
-                          medicine.stock_quantity > 0
-                            ? 'stock-state in-stock'
-                            : 'stock-state out-of-stock'
+                {medicines.map((medicine) => {
+                  const defaultUnit =
+                    medicine.units.find((unit) => unit.is_default) ??
+                    medicine.units[0];
+                  return (
+                    <article
+                      className={`medicine-row${medicine.stock_quantity <= 0 ? ' unavailable' : ''}${selectedMedicineId === medicine.client_id ? ' selected' : ''}`}
+                      data-selected={selectedMedicineId === medicine.client_id}
+                      key={medicine.client_id}
+                    >
+                      <button
+                        type="button"
+                        className="medicine-main"
+                        aria-label={`Add ${medicine.name} to the basket`}
+                        title={
+                          defaultUnit
+                            ? `Add using ${defaultUnit.name}`
+                            : 'No sellable unit available'
                         }
+                        disabled={
+                          !defaultUnit || !canAddUnit(medicine, defaultUnit)
+                        }
+                        onClick={() => {
+                          if (defaultUnit) addLine(medicine, defaultUnit);
+                        }}
                       >
-                        {medicine.stock_quantity > 0
-                          ? 'in stock'
-                          : 'Out of stock'}
-                      </span>
-                    </div>
-                    <div className="unit-chips">
-                      {medicine.units.map((unit, index) => (
-                        <button
-                          type="button"
+                        <div>
+                          <strong>{medicine.name}</strong>
+                          <small>
+                            {medicine.dosage_form} · {medicine.strength}
+                          </small>
+                        </div>
+                        <span
                           className={
-                            selectedMedicineId === medicine.client_id &&
-                            selectedUnitIndex === index
-                              ? 'unit-chip selected'
-                              : 'unit-chip'
+                            medicine.stock_quantity > 0
+                              ? 'stock-state in-stock'
+                              : 'stock-state out-of-stock'
                           }
-                          key={unit.client_id}
-                          disabled={
-                            !canAddUnit(
-                              medicine,
-                              unit,
-                              basket.some(
-                                (line) =>
-                                  line.client_id === medicine.client_id &&
-                                  line.unit.client_id !== unit.client_id,
-                              ),
-                            )
-                          }
-                          onClick={() => {
-                            setSelectedMedicineId(medicine.client_id);
-                            setSelectedUnitIndex(index);
-                            addLine(medicine, unit);
-                          }}
                         >
-                          {unit.name} <span>×{unit.qty_in_base}</span>{' '}
-                          {formatMoney(unit.price_minor)}
-                        </button>
-                      ))}
-                      {medicine.units.length === 0 && (
-                        <Badge tone="warning">No price set</Badge>
-                      )}
-                    </div>
-                  </article>
-                ))}
+                          {medicine.stock_quantity > 0
+                            ? 'in stock'
+                            : 'Out of stock'}
+                        </span>
+                      </button>
+                      <div className="unit-chips">
+                        {medicine.units.map((unit, index) => (
+                          <button
+                            type="button"
+                            className={
+                              selectedMedicineId === medicine.client_id &&
+                              selectedUnitIndex === index
+                                ? 'unit-chip selected'
+                                : 'unit-chip'
+                            }
+                            key={unit.client_id}
+                            disabled={
+                              !canAddUnit(
+                                medicine,
+                                unit,
+                                basket.some(
+                                  (line) =>
+                                    line.client_id === medicine.client_id &&
+                                    line.unit.client_id !== unit.client_id,
+                                ),
+                              )
+                            }
+                            onClick={() => {
+                              setSelectedMedicineId(medicine.client_id);
+                              setSelectedUnitIndex(index);
+                              addLine(medicine, unit);
+                            }}
+                          >
+                            {unit.name} <span>×{unit.qty_in_base}</span>{' '}
+                            {formatMoney(unit.price_minor)}
+                          </button>
+                        ))}
+                        {medicine.units.length === 0 && (
+                          <Badge tone="warning">No price set</Badge>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
                 {!medicines.length && (
                   <div className="empty-state">No medicines found</div>
                 )}
