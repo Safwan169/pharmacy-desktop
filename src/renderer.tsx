@@ -6,7 +6,10 @@ import { Card, CardBody, CardHeader } from './components/ui/card';
 import { Badge } from './components/ui/badge';
 import { Sidebar, type DesktopScreen } from './components/layout/sidebar';
 import { Topbar } from './components/layout/topbar';
+import { DesktopLogin } from './components/layout/desktop-login';
+import { desktopApi } from './components/layout/desktop-api';
 import { PageHeader } from './components/layout/page-header';
+import type { DesktopStatus } from './preload';
 import {
   ArrowLeft,
   Banknote,
@@ -20,6 +23,7 @@ import {
   Pill,
   ReceiptText,
   Search,
+  ShoppingCart,
   Smartphone,
   TrendingUp,
   Trash2,
@@ -70,6 +74,7 @@ declare global {
         client_id: string;
         receipt_reference: string;
         total: number;
+        unit_client_id: string | null;
       }>;
     };
   }
@@ -211,6 +216,22 @@ const formatMoney = (minor: number | null) =>
   `৳${((minor || 0) / 100).toFixed(2)}`;
 const formatWholeMoney = (minor: number | null) =>
   `৳${Math.round((minor || 0) / 100).toLocaleString('en-US')}`;
+const suggestCashAmounts = (totalMinor: number) => {
+  const total = totalMinor / 100;
+  const notes = [50, 100, 200, 500, 1000];
+  const amounts = new Set<number>([500, 1000]);
+  const nextHundred = Math.ceil(total / 100) * 100;
+  const candidates = [
+    ...(total > 0 ? [Math.ceil(total)] : []),
+    ...notes.filter((note) => note >= total),
+    ...(nextHundred > total ? [nextHundred] : []),
+  ];
+  for (const amount of candidates) {
+    if (amounts.size >= 6) break;
+    amounts.add(amount);
+  }
+  return [...amounts].sort((a, b) => a - b).slice(0, 6);
+};
 const todayInDhaka = () =>
   new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(
     new Date(),
@@ -223,6 +244,36 @@ const expiryDateFromMonth = (month: string) => {
 };
 const hasDesktopBridge = () =>
   typeof window !== 'undefined' && Boolean(window.pharmacyDesktop);
+
+function baseUnitForDosageForm(dosageForm: string): string {
+  const form = dosageForm.toLowerCase();
+  if (form.includes('tablet')) return 'tablet';
+  if (form.includes('capsule')) return 'capsule';
+  if (form.includes('injection') || form.includes('infusion')) return 'vial';
+  if (form.includes('sachet')) return 'sachet';
+  if (
+    form.includes('syrup') ||
+    form.includes('suspension') ||
+    form.includes('solution') ||
+    form.includes('drops') ||
+    form.includes('emulsion') ||
+    form.includes('elixir') ||
+    form.includes('mouthwash')
+  ) {
+    return 'bottle';
+  }
+  if (
+    form.includes('cream') ||
+    form.includes('ointment') ||
+    form.includes('gel') ||
+    form.includes('lotion') ||
+    form.includes('paste')
+  ) {
+    return 'tube';
+  }
+  if (form.includes('powder')) return 'sachet';
+  return 'piece';
+}
 
 function playAddTone() {
   const context = new AudioContext();
@@ -275,12 +326,28 @@ function Counter() {
   const [message, setMessage] = useState('');
   const [receipt, setReceipt] = useState<ReceiptSnapshot | null>(null);
   const [stockInLine, setStockInLine] = useState<BasketLine | null>(null);
+  const [stockInAddsToBasket, setStockInAddsToBasket] = useState(false);
+  const [priceSetupMedicine, setPriceSetupMedicine] = useState<Medicine | null>(
+    null,
+  );
   const [held, setHeld] = useState<
     Array<{ client_id: string; basket_json: string; created_at: string }>
   >([]);
   const customerSearchRequest = useRef(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const paymentButtonRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    searchInputRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    if (!message.startsWith('Sale completed:')) return;
+    const timer = window.setTimeout(() => {
+      setMessage((current) => (current === message ? '' : current));
+    }, 8000);
+    return () => window.clearTimeout(timer);
+  }, [message]);
 
   const search = async (value: string) => {
     setQuery(value);
@@ -361,16 +428,17 @@ function Counter() {
     }
   };
 
-  const addLine = (medicine: Medicine, unit?: Unit) => {
+  const addLine = (medicine: Medicine, unit?: Unit, quantity = 1) => {
     const chosen =
       unit ?? medicine.units.find((row) => row.is_default) ?? medicine.units[0];
-    if (!chosen || chosen.price_minor === null) return;
+    if (!chosen || chosen.price_minor === null || quantity < 1) return;
     const existing = basket.find(
       (line) => line.client_id === medicine.client_id,
     );
     const replacingUnit =
       existing !== undefined && existing.unit.client_id !== chosen.client_id;
-    if (!canAddUnit(medicine, chosen, replacingUnit)) return;
+    if (!canAddUnit(medicine, chosen, replacingUnit, quantity)) return;
+    setMessage('');
     setSelectedMedicineId(medicine.client_id);
     setSelectedUnitIndex(
       Math.max(
@@ -388,19 +456,51 @@ function Counter() {
           line !== currentLine
             ? line
             : line.unit.client_id === chosen.client_id
-              ? { ...line, quantity: line.quantity + 1 }
-              : { ...line, unit: chosen, quantity: 1 },
+              ? { ...line, quantity: line.quantity + quantity }
+              : { ...line, unit: chosen, quantity },
         );
       }
-      return [...current, { ...medicine, unit: chosen, quantity: 1 }];
+      return [...current, { ...medicine, unit: chosen, quantity }];
     });
     if (soundOn) playAddTone();
   };
+
+  const openStockIn = (line: BasketLine, addToBasket = false) => {
+    setStockInLine(line);
+    setStockInAddsToBasket(addToBasket);
+  };
+
+  const chooseMedicine = (medicine: Medicine, unit: Unit) => {
+    setSelectedMedicineId(medicine.client_id);
+    setSelectedUnitIndex(
+      Math.max(
+        0,
+        medicine.units.findIndex(
+          (candidate) => candidate.client_id === unit.client_id,
+        ),
+      ),
+    );
+    if (unit.is_sellable !== 1 || unit.price_minor === null) return;
+    const existing = basket.find(
+      (line) => line.client_id === medicine.client_id,
+    );
+    const replacingCurrent =
+      existing !== undefined && existing.unit.client_id !== unit.client_id;
+    if (!canAddUnit(medicine, unit, replacingCurrent)) {
+      openStockIn({ ...medicine, unit, quantity: 1 }, true);
+      return;
+    }
+    addLine(medicine, unit);
+  };
+
+  const canChooseUnit = (unit: Unit) =>
+    unit.is_sellable === 1 && unit.price_minor !== null;
 
   const canAddUnit = (
     medicine: Medicine,
     unit: Unit,
     replacingCurrent = false,
+    quantity = 1,
   ) => {
     const currentLine = basket.find(
       (line) => line.client_id === medicine.client_id,
@@ -416,7 +516,7 @@ function Counter() {
     return (
       unit.is_sellable === 1 &&
       unit.price_minor !== null &&
-      reservedStock + unit.qty_in_base <= medicine.stock_quantity
+      reservedStock + unit.qty_in_base * quantity <= medicine.stock_quantity
     );
   };
 
@@ -459,12 +559,21 @@ function Counter() {
         );
   const total = subtotal - discountMinor;
 
+  const tenderedValue = tendered.trim();
+  const tenderedTaka = /^\d+$/.test(tenderedValue)
+    ? Number(tenderedValue)
+    : null;
+  const tenderedMinor =
+    tenderedTaka !== null &&
+    Number.isSafeInteger(tenderedTaka) &&
+    Number.isSafeInteger(tenderedTaka * 100)
+      ? tenderedTaka * 100
+      : null;
   const paymentError = (() => {
-    if (payment === 'cash' && tendered.trim()) {
-      const amount = Number(tendered);
-      if (!Number.isFinite(amount) || amount * 100 < total) {
-        return 'Cash tendered must cover the total';
-      }
+    if (payment === 'cash') {
+      if (!tenderedValue) return 'Enter cash tendered';
+      if (tenderedMinor === null) return 'Enter a whole-taka cash amount';
+      if (tenderedMinor < total) return 'Cash tendered must cover the total';
     }
     if (payment === 'bank') {
       if (!bankName.trim()) return 'Enter or select a bank';
@@ -792,7 +901,7 @@ function Counter() {
       const unit = selected?.units[selectedUnitIndex];
       if (selected && unit) {
         event.preventDefault();
-        addLine(selected, unit);
+        chooseMedicine(selected, unit);
       }
     }
   };
@@ -861,8 +970,7 @@ function Counter() {
               value={query}
               onChange={(event) => void search(event.target.value)}
               onKeyDown={handleSearchKeyDown}
-              placeholder="Search by brand or ingredient"
-              autoFocus
+              placeholder="Start typing — for example “Napa” or “Paracetamol”"
             />
             {query && (
               <button
@@ -891,6 +999,12 @@ function Counter() {
                   const defaultUnit =
                     medicine.units.find((unit) => unit.is_default) ??
                     medicine.units[0];
+                  const selectedUnit =
+                    selectedMedicineId === medicine.client_id
+                      ? (medicine.units[selectedUnitIndex] ?? defaultUnit)
+                      : defaultUnit;
+                  const rowUnit =
+                    medicine.stock_quantity <= 0 ? selectedUnit : defaultUnit;
                   return (
                     <article
                       className={`medicine-row${medicine.stock_quantity <= 0 ? ' unavailable' : ''}${selectedMedicineId === medicine.client_id ? ' selected' : ''}`}
@@ -900,24 +1014,29 @@ function Counter() {
                       <button
                         type="button"
                         className="medicine-main"
-                        aria-label={`Add ${medicine.name} to the basket`}
+                        aria-label={
+                          rowUnit
+                            ? `Add ${medicine.name} to the basket`
+                            : `Set price and receive stock for ${medicine.name}`
+                        }
                         title={
-                          defaultUnit
-                            ? `Add using ${defaultUnit.name}`
-                            : 'No sellable unit available'
+                          rowUnit
+                            ? `Add using ${rowUnit.name}`
+                            : 'Set price and receive stock'
                         }
                         disabled={
-                          !defaultUnit || !canAddUnit(medicine, defaultUnit)
+                          rowUnit !== undefined && !canChooseUnit(rowUnit)
                         }
                         onClick={() => {
-                          if (defaultUnit) addLine(medicine, defaultUnit);
+                          if (rowUnit) chooseMedicine(medicine, rowUnit);
+                          else setPriceSetupMedicine(medicine);
                         }}
                       >
                         <div>
                           <strong>{medicine.name}</strong>
-                          <small>
-                            {medicine.dosage_form} · {medicine.strength}
-                          </small>
+                          {medicine.dosage_form && (
+                            <small>{medicine.dosage_form}</small>
+                          )}
                         </div>
                         <span
                           className={
@@ -931,42 +1050,82 @@ function Counter() {
                             : 'Out of stock'}
                         </span>
                       </button>
-                      <div className="unit-chips">
-                        {medicine.units.map((unit, index) => (
-                          <button
-                            type="button"
-                            className={
-                              selectedMedicineId === medicine.client_id &&
-                              selectedUnitIndex === index
-                                ? 'unit-chip selected'
-                                : 'unit-chip'
-                            }
-                            key={unit.client_id}
-                            disabled={
-                              !canAddUnit(
-                                medicine,
-                                unit,
-                                basket.some(
-                                  (line) =>
-                                    line.client_id === medicine.client_id &&
-                                    line.unit.client_id !== unit.client_id,
-                                ),
-                              )
-                            }
-                            onClick={() => {
-                              setSelectedMedicineId(medicine.client_id);
-                              setSelectedUnitIndex(index);
-                              addLine(medicine, unit);
-                            }}
-                          >
-                            {unit.name} <span>×{unit.qty_in_base}</span>{' '}
-                            {formatMoney(unit.price_minor)}
-                          </button>
-                        ))}
-                        {medicine.units.length === 0 && (
-                          <Badge tone="warning">No price set</Badge>
-                        )}
-                      </div>
+                      {medicine.stock_quantity <= 0 &&
+                      medicine.units.length > 0 ? (
+                        <div className="out-of-stock-unit">
+                          {medicine.units.length > 1 ? (
+                            <select
+                              aria-label={`Select unit for ${medicine.name}`}
+                              value={selectedUnit?.client_id ?? ''}
+                              onChange={(event) => {
+                                const unitIndex = medicine.units.findIndex(
+                                  (unit) =>
+                                    unit.client_id === event.target.value,
+                                );
+                                if (unitIndex >= 0) {
+                                  setSelectedMedicineId(medicine.client_id);
+                                  setSelectedUnitIndex(unitIndex);
+                                }
+                              }}
+                            >
+                              {medicine.units.map((unit) => (
+                                <option
+                                  key={unit.client_id}
+                                  value={unit.client_id}
+                                >
+                                  {unit.name}
+                                  {unit.qty_in_base > 1
+                                    ? ` ×${unit.qty_in_base}`
+                                    : ''}{' '}
+                                  {formatMoney(unit.price_minor)}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <span>
+                              {medicine.units[0].name}
+                              {medicine.units[0].qty_in_base > 1
+                                ? ` ×${medicine.units[0].qty_in_base}`
+                                : ''}{' '}
+                              {formatMoney(medicine.units[0].price_minor)}
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="unit-chips">
+                          {medicine.units.map((unit, index) => (
+                            <button
+                              type="button"
+                              className={[
+                                'unit-chip',
+                                unit.is_default ? 'default' : '',
+                                selectedMedicineId === medicine.client_id &&
+                                selectedUnitIndex === index
+                                  ? 'selected'
+                                  : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' ')}
+                              key={unit.client_id}
+                              disabled={!canChooseUnit(unit)}
+                              onClick={() => {
+                                setSelectedMedicineId(medicine.client_id);
+                                setSelectedUnitIndex(index);
+                                chooseMedicine(medicine, unit);
+                              }}
+                            >
+                              {unit.name}
+                              {unit.qty_in_base > 1 && (
+                                <span> ×{unit.qty_in_base}</span>
+                              )}{' '}
+                              {formatMoney(unit.price_minor)}
+                            </button>
+                          ))}
+                          {medicine.units.length === 0 && (
+                            <Badge tone="warning">No price set</Badge>
+                          )}
+                        </div>
+                      )}
                     </article>
                   );
                 })}
@@ -974,71 +1133,71 @@ function Counter() {
                   <div className="empty-state">No medicines found</div>
                 )}
               </>
-            ) : (
-              <section className="favourites-section" aria-label="Sells most">
-                <div className="favourites-heading">
-                  <span className="favourites-heading-icon">
-                    <TrendingUp size={15} aria-hidden />
-                  </span>
-                  <strong>Sells most</strong>
-                  <span>One tap adds it to the basket.</span>
-                </div>
-                {favourites.length ? (
-                  <div className="favourites-grid">
-                    {favourites.map((medicine, index) => {
-                      const unit =
-                        medicine.units.find((row) => row.is_default) ??
-                        medicine.units[0];
-                      if (!unit) return null;
-                      const low =
-                        medicine.stock_quantity < unit.qty_in_base * 3;
-                      return (
-                        <button
-                          type="button"
-                          className="favourite-tile"
-                          key={medicine.client_id}
-                          disabled={!canAddUnit(medicine, unit)}
-                          onClick={() => addLine(medicine, unit)}
-                        >
-                          <span className="favourite-tile-icon">
-                            <Pill size={16} aria-hidden />
-                          </span>
-                          <span className="favourite-tile-copy">
-                            <span className="favourite-tile-name">
-                              {medicine.name}
-                            </span>
-                            <span
-                              className={
-                                low ? 'favourite-low-stock' : 'favourite-unit'
-                              }
-                            >
-                              {low
-                                ? `Low stock · ${medicine.stock_quantity} left`
-                                : unit.name}
-                            </span>
-                          </span>
-                          <span className="favourite-price">
-                            {formatMoney(unit.price_minor)}
-                          </span>
-                          {index < 9 && (
-                            <span className="favourite-rank">{index + 1}</span>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="empty-state">
-                    No local sales in the last 30 days yet.
-                  </div>
-                )}
-              </section>
-            )}
+            ) : null}
           </div>
         </Card>
+        {!query.trim() && (
+          <section className="favourites-section" aria-label="Sells most">
+            <div className="favourites-heading">
+              <span className="favourites-heading-icon">
+                <TrendingUp size={15} aria-hidden />
+              </span>
+              <strong>Sells most</strong>
+              <span>One tap adds it to the basket.</span>
+            </div>
+            {favourites.length ? (
+              <div className="favourites-grid">
+                {favourites.map((medicine, index) => {
+                  const unit =
+                    medicine.units.find((row) => row.is_default) ??
+                    medicine.units[0];
+                  if (!unit) return null;
+                  const low = medicine.stock_quantity < unit.qty_in_base * 3;
+                  return (
+                    <button
+                      type="button"
+                      className="favourite-tile"
+                      key={medicine.client_id}
+                      disabled={!canAddUnit(medicine, unit)}
+                      onClick={() => addLine(medicine, unit)}
+                    >
+                      <span className="favourite-tile-icon">
+                        <Pill size={16} aria-hidden />
+                      </span>
+                      <span className="favourite-tile-copy">
+                        <span className="favourite-tile-name">
+                          {medicine.name}
+                        </span>
+                        <span
+                          className={
+                            low ? 'favourite-low-stock' : 'favourite-unit'
+                          }
+                        >
+                          {low
+                            ? `Low stock · ${medicine.stock_quantity} left`
+                            : unit.name}
+                        </span>
+                      </span>
+                      <span className="favourite-price">
+                        {formatMoney(unit.price_minor)}
+                      </span>
+                      {index < 9 && (
+                        <span className="favourite-rank">{index + 1}</span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="empty-state">
+                No local sales in the last 30 days yet.
+              </div>
+            )}
+          </section>
+        )}
       </div>
 
-      <Card className="basket-panel">
+      <Card className={`basket-panel${basket.length === 0 ? ' empty' : ''}`}>
         <CardHeader
           title="Basket"
           description={`${basket.length} ${basket.length === 1 ? 'item' : 'items'}`}
@@ -1071,14 +1230,11 @@ function Counter() {
               >
                 <UserRound size={14} aria-hidden /> Take due
               </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => void hold()}
-                disabled={!basket.length}
-              >
-                <PauseCircle size={14} aria-hidden /> Hold
-              </Button>
+              {basket.length > 0 && (
+                <Button size="sm" variant="ghost" onClick={() => void hold()}>
+                  <PauseCircle size={14} aria-hidden /> Hold
+                </Button>
+              )}
               {held.length > 0 && (
                 <Button
                   size="sm"
@@ -1131,8 +1287,8 @@ function Counter() {
                 <div className="basket-line-copy">
                   <strong>{line.name}</strong>
                   <small>
-                    {line.dosage_form} · {formatMoney(line.unit.price_minor)} /{' '}
-                    {line.unit.name}
+                    {line.dosage_form && `${line.dosage_form} · `}
+                    {formatMoney(line.unit.price_minor)} / {line.unit.name}
                     {line.unit.qty_in_base > 1 && ` ×${line.unit.qty_in_base}`}
                   </small>
                 </div>
@@ -1140,7 +1296,8 @@ function Counter() {
                   <Button
                     size="sm"
                     variant="secondary"
-                    onClick={() => setStockInLine(line)}
+                    className="basket-stock-in-button"
+                    onClick={() => openStockIn(line)}
                   >
                     Stock in
                   </Button>
@@ -1199,7 +1356,17 @@ function Counter() {
               </div>
             </div>
           ))}
-          {!basket.length && <div className="empty-state">Basket is empty</div>}
+          {!basket.length && (
+            <div className="basket-empty-state">
+              <span className="basket-empty-icon">
+                <ShoppingCart size={20} aria-hidden />
+              </span>
+              <strong>The basket is empty</strong>
+              <span>
+                Search for a medicine on the left and select it to add it here.
+              </span>
+            </div>
+          )}
           {basket.length > 0 && (
             <p className="basket-key-hint">
               ↑↓ pick a line · +/- quantity · Delete removes · Ctrl+Enter takes
@@ -1208,288 +1375,332 @@ function Counter() {
           )}
         </div>
 
-        <div className="discount-control">
-          <span>Discount</span>
-          <div>
-            <select
-              value={discountType}
-              onChange={(event) =>
-                setDiscountType(event.target.value as 'percentage' | 'flat')
-              }
-              aria-label="Discount type"
-            >
-              <option value="percentage">%</option>
-              <option value="flat">৳</option>
-            </select>
-            <Input
-              type="number"
-              min="0"
-              max={discountType === 'percentage' ? 100 : undefined}
-              step="0.01"
-              value={discount}
-              onChange={(event) => setDiscount(event.target.value)}
-              placeholder="0"
-            />
-          </div>
-        </div>
-        {discountError && <p className="receipt-error">{discountError}</p>}
-        <dl className="totals">
-          <div>
-            <dt>Subtotal</dt>
-            <dd>{formatWholeMoney(subtotal)}</dd>
-          </div>
-          {discountMinor > 0 && (
-            <div className="discount-total">
-              <dt>Discount</dt>
-              <dd>−{formatWholeMoney(discountMinor)}</dd>
+        {basket.length > 0 && (
+          <>
+            <div className="discount-control">
+              <span>Discount</span>
+              <div>
+                <select
+                  value={discountType}
+                  onChange={(event) =>
+                    setDiscountType(event.target.value as 'percentage' | 'flat')
+                  }
+                  aria-label="Discount type"
+                >
+                  <option value="percentage">%</option>
+                  <option value="flat">৳</option>
+                </select>
+                <Input
+                  type="text"
+                  inputMode="decimal"
+                  value={discount}
+                  onChange={(event) => setDiscount(event.target.value)}
+                  placeholder="0"
+                  aria-label="Discount value"
+                />
+              </div>
             </div>
-          )}
-          <div className="grand-total">
-            <dt>Total to pay</dt>
-            <dd>{formatWholeMoney(total)}</dd>
-          </div>
-        </dl>
-        <div className="payment-box">
-          <span className="payment-heading">How are they paying?</span>
-          <div className="payment-grid">
-            {(['cash', 'bkash', 'bank', 'due'] as const).map((method) => (
-              <button
-                type="button"
-                className={
-                  payment === method
-                    ? 'payment-option active'
-                    : 'payment-option'
-                }
-                key={method}
-                onClick={() => setPayment(method)}
-              >
-                {method === 'cash' && <Banknote size={16} aria-hidden />}
-                {method === 'bkash' && <Smartphone size={16} aria-hidden />}
-                {method === 'bank' && <Landmark size={16} aria-hidden />}
-                {method === 'due' && <UserRound size={16} aria-hidden />}
-                <span>
-                  {method === 'bkash'
-                    ? 'bKash'
-                    : method[0].toUpperCase() + method.slice(1)}
-                </span>
-              </button>
-            ))}
-          </div>
-          {payment === 'cash' && (
-            <label>
-              Cash tendered
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={tendered}
-                onChange={(event) => setTendered(event.target.value)}
-                inputMode="decimal"
-                placeholder={(total / 100).toFixed(2)}
-              />
-              <small className="change-preview">
-                Change:{' '}
-                {formatMoney(
-                  Math.max(0, Number(tendered || total / 100) * 100 - total),
-                )}
-              </small>
-            </label>
-          )}
-          {payment === 'bkash' && (
-            <label>
-              bKash TrxID
-              <input
-                value={trxId}
-                onChange={(event) => setTrxId(event.target.value.toUpperCase())}
-                placeholder="Optional"
-                maxLength={30}
-              />
-            </label>
-          )}
-          {payment === 'bank' && (
-            <label>
-              Bank
-              <input
-                list="configured-bank-names"
-                value={bankName}
-                onChange={(event) => setBankName(event.target.value)}
-                placeholder="Type or select bank"
-              />
-              <datalist id="configured-bank-names">
-                {bankNames.map((name) => (
-                  <option value={name} key={name} />
-                ))}
-              </datalist>
-            </label>
-          )}
-          {payment === 'due' && (
-            <div className="customer-picker">
-              {selectedCustomer ? (
-                <div className="customer-selected">
-                  <span>
-                    <strong>{selectedCustomer.name}</strong>
-                    <small>{selectedCustomer.phone}</small>
-                    {selectedCustomer.due_balance_minor > 0 && (
-                      <small>
-                        Existing due:{' '}
-                        {formatMoney(selectedCustomer.due_balance_minor)}
-                      </small>
-                    )}
-                  </span>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => {
-                      setSelectedCustomer(null);
-                      void searchCustomerOptions(customerQuery);
-                    }}
-                  >
-                    Change
-                  </Button>
+            {discountError && <p className="receipt-error">{discountError}</p>}
+            <dl className="totals">
+              <div>
+                <dt>Subtotal</dt>
+                <dd>{formatWholeMoney(subtotal)}</dd>
+              </div>
+              {discountMinor > 0 && (
+                <div className="discount-total">
+                  <dt>Discount</dt>
+                  <dd>−{formatWholeMoney(discountMinor)}</dd>
                 </div>
-              ) : addingCustomer ? (
-                <div className="new-customer-form">
-                  <strong>New customer</strong>
-                  <input
-                    aria-label="New customer name"
-                    value={newCustomerName}
-                    onChange={(event) => setNewCustomerName(event.target.value)}
-                    placeholder="Customer name"
-                    maxLength={100}
-                    required
-                  />
-                  <input
-                    aria-label="New customer phone"
-                    value={newCustomerPhone}
-                    onChange={(event) =>
-                      setNewCustomerPhone(event.target.value)
-                    }
-                    placeholder="Phone number (required)"
-                    inputMode="tel"
-                    maxLength={20}
-                    required
-                  />
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setAddingCustomer(false)}
-                  >
-                    Cancel
-                  </Button>
-                </div>
-              ) : (
-                <>
-                  <label>
-                    Customer by name or phone
-                    <input
-                      value={customerQuery}
-                      onChange={(event) =>
-                        void searchCustomerOptions(event.target.value)
-                      }
-                      onFocus={() => void searchCustomerOptions(customerQuery)}
-                      placeholder="Search customers"
-                    />
-                  </label>
-                  {customers.length > 0 && (
-                    <div className="customer-options">
-                      {customers.map((customer) => (
-                        <button
-                          key={customer.client_id}
-                          type="button"
-                          onClick={() => {
-                            setSelectedCustomer(customer);
-                            setCustomerQuery('');
-                            setCustomers([]);
-                          }}
-                        >
-                          <span>
-                            <strong>{customer.name}</strong>
-                            <small>{customer.phone || 'No phone'}</small>
-                          </span>
-                          {customer.due_balance_minor > 0 && (
-                            <small>
-                              Due {formatMoney(customer.due_balance_minor)}
-                            </small>
-                          )}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => {
-                      const digits = customerQuery.replace(/\D/g, '');
-                      setNewCustomerName(
-                        digits.length >= 6 ? '' : customerQuery,
-                      );
-                      setNewCustomerPhone(
-                        digits.length >= 6 ? customerQuery : '',
-                      );
-                      setAddingCustomer(true);
-                      setCustomers([]);
-                    }}
-                  >
-                    <Plus size={14} aria-hidden /> Add customer
-                  </Button>
-                </>
               )}
-              {selectedCustomer && (
-                <div className="due-part-payment">
+              <div className="grand-total">
+                <dt>Total to pay</dt>
+                <dd>{formatWholeMoney(total)}</dd>
+              </div>
+            </dl>
+            <div className="payment-box">
+              <span className="payment-heading">How are they paying?</span>
+              <div className="payment-grid">
+                {(['cash', 'bkash', 'bank', 'due'] as const).map((method) => (
+                  <button
+                    type="button"
+                    className={
+                      payment === method
+                        ? 'payment-option active'
+                        : 'payment-option'
+                    }
+                    key={method}
+                    onClick={() => setPayment(method)}
+                  >
+                    {method === 'cash' && <Banknote size={16} aria-hidden />}
+                    {method === 'bkash' && <Smartphone size={16} aria-hidden />}
+                    {method === 'bank' && <Landmark size={16} aria-hidden />}
+                    {method === 'due' && <UserRound size={16} aria-hidden />}
+                    <span>
+                      {method === 'bkash'
+                        ? 'bKash'
+                        : method[0].toUpperCase() + method.slice(1)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+              {payment === 'cash' && (
+                <div className="cash-payment-fields">
                   <label>
-                    Paying now (optional)
+                    Cash tendered
                     <input
-                      type="number"
-                      min="0"
-                      step="0.01"
-                      value={paidNow}
-                      onChange={(event) => setPaidNow(event.target.value)}
-                      placeholder="0.00"
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      value={tendered}
+                      onChange={(event) => setTendered(event.target.value)}
+                      placeholder={String(Math.ceil(total / 100))}
                     />
                   </label>
-                  {paidNow.trim() && (
+                  <div
+                    className="cash-quick-amounts"
+                    role="group"
+                    aria-label="Quick cash amounts"
+                  >
+                    {suggestCashAmounts(total).map((amount) => (
+                      <button
+                        key={amount}
+                        type="button"
+                        onClick={() => setTendered(String(amount))}
+                      >
+                        {amount}
+                      </button>
+                    ))}
+                  </div>
+                  {tenderedMinor !== null && (
+                    <small
+                      className={`change-preview ${
+                        tenderedMinor < total ? 'is-short' : 'is-change'
+                      }`}
+                    >
+                      {tenderedMinor < total
+                        ? `Short by: ${formatMoney(total - tenderedMinor)}`
+                        : `Change: ${formatMoney(tenderedMinor - total)}`}
+                    </small>
+                  )}
+                </div>
+              )}
+              {payment === 'bkash' && (
+                <label>
+                  bKash TrxID
+                  <input
+                    value={trxId}
+                    onChange={(event) =>
+                      setTrxId(event.target.value.toUpperCase())
+                    }
+                    placeholder="Optional"
+                    maxLength={30}
+                  />
+                </label>
+              )}
+              {payment === 'bank' && (
+                <label>
+                  Bank
+                  <input
+                    list="configured-bank-names"
+                    value={bankName}
+                    onChange={(event) => setBankName(event.target.value)}
+                    placeholder="Type or select bank"
+                  />
+                  <datalist id="configured-bank-names">
+                    {bankNames.map((name) => (
+                      <option value={name} key={name} />
+                    ))}
+                  </datalist>
+                </label>
+              )}
+              {payment === 'due' && (
+                <div className="customer-picker">
+                  {selectedCustomer ? (
+                    <div className="customer-selected">
+                      <span>
+                        <strong>{selectedCustomer.name}</strong>
+                        <small>{selectedCustomer.phone}</small>
+                        {selectedCustomer.due_balance_minor > 0 && (
+                          <small>
+                            Existing due:{' '}
+                            {formatMoney(selectedCustomer.due_balance_minor)}
+                          </small>
+                        )}
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          setSelectedCustomer(null);
+                          void searchCustomerOptions(customerQuery);
+                        }}
+                      >
+                        Change
+                      </Button>
+                    </div>
+                  ) : addingCustomer ? (
+                    <div className="new-customer-form">
+                      <strong>New customer</strong>
+                      <input
+                        aria-label="New customer name"
+                        value={newCustomerName}
+                        onChange={(event) =>
+                          setNewCustomerName(event.target.value)
+                        }
+                        placeholder="Customer name"
+                        maxLength={100}
+                        required
+                      />
+                      <input
+                        aria-label="New customer phone"
+                        value={newCustomerPhone}
+                        onChange={(event) =>
+                          setNewCustomerPhone(event.target.value)
+                        }
+                        placeholder="Phone number (required)"
+                        inputMode="tel"
+                        maxLength={20}
+                        required
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setAddingCustomer(false)}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  ) : (
                     <>
                       <label>
-                        Payment method
-                        <select
-                          value={paidNowMethod}
+                        Customer by name or phone
+                        <input
+                          value={customerQuery}
                           onChange={(event) =>
-                            setPaidNowMethod(
-                              event.target.value as 'cash' | 'bkash',
-                            )
+                            void searchCustomerOptions(event.target.value)
                           }
-                        >
-                          <option value="cash">Cash</option>
-                          <option value="bkash">bKash</option>
-                        </select>
+                          onFocus={() =>
+                            void searchCustomerOptions(customerQuery)
+                          }
+                          placeholder="Search customers"
+                        />
                       </label>
-                      {paidNowMethod === 'bkash' && (
-                        <label>
-                          bKash TrxID
-                          <input
-                            value={paidNowTrxId}
-                            onChange={(event) =>
-                              setPaidNowTrxId(event.target.value.toUpperCase())
-                            }
-                            placeholder="Optional"
-                            maxLength={30}
-                          />
-                        </label>
+                      {customers.length > 0 && (
+                        <div className="customer-options">
+                          {customers.map((customer) => (
+                            <button
+                              key={customer.client_id}
+                              type="button"
+                              onClick={() => {
+                                setSelectedCustomer(customer);
+                                setCustomerQuery('');
+                                setCustomers([]);
+                              }}
+                            >
+                              <span>
+                                <strong>{customer.name}</strong>
+                                <small>{customer.phone || 'No phone'}</small>
+                              </span>
+                              {customer.due_balance_minor > 0 && (
+                                <small>
+                                  Due {formatMoney(customer.due_balance_minor)}
+                                </small>
+                              )}
+                            </button>
+                          ))}
+                        </div>
                       )}
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => {
+                          const digits = customerQuery.replace(/\D/g, '');
+                          setNewCustomerName(
+                            digits.length >= 6 ? '' : customerQuery,
+                          );
+                          setNewCustomerPhone(
+                            digits.length >= 6 ? customerQuery : '',
+                          );
+                          setAddingCustomer(true);
+                          setCustomers([]);
+                        }}
+                      >
+                        <Plus size={14} aria-hidden /> Add customer
+                      </Button>
                     </>
+                  )}
+                  {selectedCustomer && (
+                    <div className="due-part-payment">
+                      <label>
+                        Paying now (optional)
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={paidNow}
+                          onChange={(event) => setPaidNow(event.target.value)}
+                          placeholder="0.00"
+                        />
+                      </label>
+                      {paidNow.trim() && (
+                        <>
+                          <label>
+                            Payment method
+                            <select
+                              value={paidNowMethod}
+                              onChange={(event) =>
+                                setPaidNowMethod(
+                                  event.target.value as 'cash' | 'bkash',
+                                )
+                              }
+                            >
+                              <option value="cash">Cash</option>
+                              <option value="bkash">bKash</option>
+                            </select>
+                          </label>
+                          {paidNowMethod === 'bkash' && (
+                            <label>
+                              bKash TrxID
+                              <input
+                                value={paidNowTrxId}
+                                onChange={(event) =>
+                                  setPaidNowTrxId(
+                                    event.target.value.toUpperCase(),
+                                  )
+                                }
+                                placeholder="Optional"
+                                maxLength={30}
+                              />
+                            </label>
+                          )}
+                        </>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
             </div>
-          )}
-        </div>
-        {paymentError && (
-          <p className="receipt-error" role="alert">
-            {paymentError}
-          </p>
+            {paymentError && (
+              <p className="receipt-error" role="alert">
+                {paymentError}
+              </p>
+            )}
+            <Button
+              ref={paymentButtonRef}
+              variant="primary"
+              disabled={
+                !basket.length || Boolean(paymentError || discountError)
+              }
+              className="basket-checkout-button"
+              onClick={() => void checkout()}
+            >
+              {payment === 'due' ? 'Record on account' : 'Take payment'} ·{' '}
+              {formatWholeMoney(total)}
+            </Button>
+          </>
         )}
         {message && (
           <div
@@ -1504,29 +1715,26 @@ function Counter() {
             {message}
           </div>
         )}
-        <Button
-          ref={paymentButtonRef}
-          variant="primary"
-          disabled={!basket.length || Boolean(paymentError || discountError)}
-          onClick={() => void checkout()}
-        >
-          {payment === 'due' ? 'Record on account' : 'Take payment'} ·{' '}
-          {formatWholeMoney(total)}
-        </Button>
       </Card>
       {stockInLine && (
         <StockInModal
           item={stockInLine}
-          onDismiss={() => setStockInLine(null)}
+          onDismiss={() => {
+            setStockInLine(null);
+            setStockInAddsToBasket(false);
+          }}
           onAdded={(quantity, receiptReference) => {
             const addedBaseQuantity = quantity * stockInLine.unit.qty_in_base;
+            const updatedMedicine = {
+              ...stockInLine,
+              stock_quantity: stockInLine.stock_quantity + addedBaseQuantity,
+            };
             setMedicines((rows) =>
               rows.map((medicine) =>
                 medicine.client_id === stockInLine.client_id
                   ? {
                       ...medicine,
-                      stock_quantity:
-                        medicine.stock_quantity + addedBaseQuantity,
+                      stock_quantity: updatedMedicine.stock_quantity,
                     }
                   : medicine,
               ),
@@ -1536,13 +1744,47 @@ function Counter() {
                 line.client_id === stockInLine.client_id
                   ? {
                       ...line,
-                      stock_quantity: line.stock_quantity + addedBaseQuantity,
+                      stock_quantity: updatedMedicine.stock_quantity,
                     }
                   : line,
               ),
             );
-            setMessage(`Stock received locally: ${receiptReference}`);
+            if (stockInAddsToBasket) {
+              addLine(updatedMedicine, stockInLine.unit, quantity);
+            }
+            setMessage(
+              stockInAddsToBasket
+                ? `Stock received locally and added to basket: ${receiptReference}`
+                : `Stock received locally: ${receiptReference}`,
+            );
             setStockInLine(null);
+            setStockInAddsToBasket(false);
+          }}
+        />
+      )}
+      {priceSetupMedicine && (
+        <PriceAndStockModal
+          item={priceSetupMedicine}
+          onDismiss={() => setPriceSetupMedicine(null)}
+          onSaved={(result) => {
+            const updatedMedicine = {
+              ...priceSetupMedicine,
+              stock_quantity:
+                priceSetupMedicine.stock_quantity + result.quantity,
+              units: [result.unit],
+            };
+            setMedicines((rows) =>
+              rows.map((medicine) =>
+                medicine.client_id === updatedMedicine.client_id
+                  ? updatedMedicine
+                  : medicine,
+              ),
+            );
+            setPriceSetupMedicine(null);
+            addLine(updatedMedicine, result.unit);
+            setMessage(
+              `Stock received locally and price set; added to basket: ${result.receiptReference}`,
+            );
           }}
         />
       )}
@@ -1584,6 +1826,15 @@ function SaleReceiptDialog({
       role="dialog"
       aria-modal="true"
       aria-labelledby="sale-receipt-title"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onDismiss();
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          onDismiss();
+        }
+      }}
     >
       <article className="sale-receipt-card">
         <header>
@@ -2504,6 +2755,235 @@ function StockInModal({
               </Button>
               <Button type="submit" disabled={!valid || submitting}>
                 {submitting ? 'Stocking in…' : 'Stock in'}
+              </Button>
+            </div>
+          </form>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+function PriceAndStockModal({
+  item,
+  onDismiss,
+  onSaved,
+}: {
+  item: Medicine;
+  onDismiss: () => void;
+  onSaved: (result: {
+    quantity: number;
+    receiptReference: string;
+    unit: Unit;
+  }) => void;
+}) {
+  const [sellingPrice, setSellingPrice] = useState('');
+  const [purchaseCost, setPurchaseCost] = useState('');
+  const [quantity, setQuantity] = useState('1');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const unitName = baseUnitForDosageForm(item.dosage_form);
+  const sellingMinor = Math.round(Number(sellingPrice) * 100);
+  const costMinor = Math.round(Number(purchaseCost) * 100);
+  const belowMinimum =
+    sellingPrice.trim() !== '' &&
+    item.minimum_price_minor !== null &&
+    sellingMinor < item.minimum_price_minor;
+  const parsedQuantity = Number(quantity);
+  const validMoney = (value: string) =>
+    /^\d{1,8}(?:\.\d{1,2})?$/.test(value.trim());
+  const valid =
+    validMoney(sellingPrice) &&
+    validMoney(purchaseCost) &&
+    Number.isSafeInteger(parsedQuantity) &&
+    parsedQuantity > 0 &&
+    Number.isSafeInteger(sellingMinor) &&
+    Number.isSafeInteger(costMinor) &&
+    Number.isSafeInteger(costMinor * parsedQuantity) &&
+    !belowMinimum;
+
+  const submit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!valid || submitting) return;
+    setSubmitting(true);
+    setError('');
+
+    try {
+      const result = await window.pharmacyDesktop.receiveStock({
+        source_type: 'supplier',
+        received_at: todayInDhaka(),
+        paid_amount: (parsedQuantity * costMinor) / 100,
+        paid_method: 'cash',
+        paid_from_drawer: true,
+        items: [
+          {
+            variant_id: item.client_id,
+            name: item.name,
+            unit_name: unitName,
+            quantity: parsedQuantity,
+            qty_in_base: 1,
+            unit_cost: costMinor,
+            sell_prices: [
+              {
+                unit_name: unitName,
+                qty_in_base: 1,
+                price_minor: sellingMinor,
+              },
+            ],
+          },
+        ],
+      });
+      if (!result.unit_client_id) {
+        throw new Error(
+          'Stock was received, but the selling unit was not saved.',
+        );
+      }
+      onSaved({
+        quantity: parsedQuantity,
+        receiptReference: result.receipt_reference,
+        unit: {
+          client_id: result.unit_client_id,
+          name: unitName,
+          qty_in_base: 1,
+          price_minor: sellingMinor,
+          is_sellable: 1,
+          is_default: 1,
+        },
+      });
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : 'Price and stock setup failed.',
+      );
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className="stock-in-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="price-stock-title"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !submitting) onDismiss();
+      }}
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        if (event.key === 'Escape' && !submitting) {
+          event.preventDefault();
+          onDismiss();
+          return;
+        }
+        if (event.key === 'Tab') {
+          const focusable = Array.from(
+            dialogRef.current?.querySelectorAll<HTMLElement>(
+              'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            ) ?? [],
+          ).filter((element) => element.offsetParent !== null);
+          if (focusable.length === 0) {
+            event.preventDefault();
+            return;
+          }
+          const first = focusable[0];
+          const last = focusable[focusable.length - 1];
+          if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault();
+            last.focus();
+          } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            first.focus();
+          }
+        }
+      }}
+    >
+      <div ref={dialogRef} className="stock-in-dialog">
+        <Card className="stock-in-dialog-card">
+          <div className="stock-in-heading">
+            <div>
+              <h2 id="price-stock-title">Set price and receive stock</h2>
+              <p>{item.name}</p>
+              <small>
+                {[item.dosage_form, item.strength].filter(Boolean).join(' · ')}
+              </small>
+            </div>
+            <button
+              type="button"
+              className="stock-in-close"
+              aria-label="Close"
+              disabled={submitting}
+              onClick={onDismiss}
+            >
+              <X size={16} aria-hidden />
+            </button>
+          </div>
+          <form
+            className="stock-in-form"
+            onSubmit={(event) => void submit(event)}
+          >
+            <label>
+              Selling price · per {unitName}
+              <input
+                autoFocus
+                type="number"
+                min="0"
+                step="0.01"
+                inputMode="decimal"
+                value={sellingPrice}
+                onChange={(event) => setSellingPrice(event.target.value)}
+                required
+              />
+            </label>
+            {belowMinimum && (
+              <p className="stock-in-error" role="alert">
+                Selling price cannot be below the configured minimum.
+              </p>
+            )}
+            <label>
+              Purchase / cost price · per {unitName}
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                inputMode="decimal"
+                value={purchaseCost}
+                onChange={(event) => setPurchaseCost(event.target.value)}
+                required
+              />
+            </label>
+            <label>
+              Quantity to receive · {unitName}
+              <input
+                type="number"
+                min="1"
+                step="1"
+                inputMode="numeric"
+                value={quantity}
+                onChange={(event) => setQuantity(event.target.value)}
+                required
+              />
+            </label>
+            <p className="stock-in-unit">
+              The full purchase cost will be recorded as paid in cash.
+            </p>
+            {error && (
+              <p className="stock-in-error" role="alert">
+                {error}
+              </p>
+            )}
+            <div className="stock-in-actions">
+              <Button
+                type="button"
+                variant="ghost"
+                disabled={submitting}
+                onClick={onDismiss}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" disabled={!valid || submitting}>
+                {submitting ? 'Saving…' : 'Set price and receive stock'}
               </Button>
             </div>
           </form>
@@ -3634,6 +4114,41 @@ function Sales() {
 }
 
 function App() {
+  const [status, setStatus] = useState<DesktopStatus | null>(null);
+  const [statusError, setStatusError] = useState('');
+
+  async function loadStatus() {
+    try {
+      setStatus(await desktopApi.getStatus());
+      setStatusError('');
+    } catch (reason) {
+      setStatusError(reason instanceof Error ? reason.message : String(reason));
+    }
+  }
+
+  useEffect(() => {
+    void loadStatus();
+  }, []);
+
+  if (!status) {
+    return (
+      <main className="desktop-login-loading">
+        <p>{statusError || 'Preparing the local pharmacy database…'}</p>
+        {statusError ? (
+          <Button variant="primary" onClick={() => void loadStatus()}>
+            Retry
+          </Button>
+        ) : null}
+      </main>
+    );
+  }
+  if (!status.connected) {
+    return <DesktopLogin status={status} onConnected={loadStatus} />;
+  }
+  return <PharmacyApp role={status.role ?? 'cashier'} />;
+}
+
+function PharmacyApp({ role }: { role: 'owner' | 'cashier' }) {
   const [screen, setScreen] = useState<Screen>('Counter');
 
   return (
@@ -3642,6 +4157,7 @@ function App() {
     >
       <Sidebar
         current={screen}
+        role={role}
         compact={screen === 'Counter'}
         onNavigate={setScreen}
       />
@@ -3651,13 +4167,21 @@ function App() {
           <div
             className={`screen-page${screen === 'Receive stock' ? ' stock-screen-page' : ''}`}
           >
-            {screen !== 'Counter' && screen !== 'Sales' && (
+            {screen !== 'Sales' && (
               <PageHeader
-                title={screen === 'Receive stock' ? 'Receive stock' : screen}
+                title={
+                  screen === 'Receive stock'
+                    ? 'Receive stock'
+                    : screen === 'Counter'
+                      ? 'Counter'
+                      : screen
+                }
                 description={
                   screen === 'Receive stock'
                     ? 'Enter a delivery line by line. Each line becomes a batch with its own expiry date and cost.'
-                    : 'Search completed and locally pending sales.'
+                    : screen === 'Counter'
+                      ? 'Add what the customer is buying, then take payment. Nothing is charged until the whole basket goes through.'
+                      : 'Search completed and locally pending sales.'
                 }
               />
             )}

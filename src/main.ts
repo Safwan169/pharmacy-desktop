@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, ipcMain, net, safeStorage } from 'electron';
 import path from 'node:path';
 import started from 'electron-squirrel-startup';
 import Database from 'better-sqlite3';
@@ -27,7 +27,11 @@ function openDatabase() {
       device_uuid TEXT NOT NULL,
       pull_cursor TEXT,
       last_sync_at TEXT,
-      account_subject TEXT
+      account_subject TEXT,
+      bootstrap_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS app_config (
+      key TEXT PRIMARY KEY, value TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS products (
       server_id INTEGER, client_id TEXT PRIMARY KEY, name TEXT NOT NULL,
@@ -36,7 +40,8 @@ function openDatabase() {
     );
     CREATE TABLE IF NOT EXISTS variants (
       server_id INTEGER, client_id TEXT PRIMARY KEY, product_client_id TEXT,
-      name TEXT NOT NULL, barcode TEXT, stock_quantity INTEGER NOT NULL DEFAULT 0,
+      name TEXT NOT NULL, strength TEXT, dosage_form TEXT, barcode TEXT,
+      stock_quantity INTEGER NOT NULL DEFAULT 0,
       minimum_price_minor INTEGER, mrp_minor INTEGER, is_active INTEGER NOT NULL DEFAULT 1,
       updated_at TEXT
     );
@@ -153,6 +158,21 @@ function openDatabase() {
   const movementColumns = db
     .prepare('PRAGMA table_info(stock_movements)')
     .all() as Array<{ name: string }>;
+  const variantColumns = db
+    .prepare('PRAGMA table_info(variants)')
+    .all() as Array<{ name: string }>;
+  const syncStateColumns = db
+    .prepare('PRAGMA table_info(sync_state)')
+    .all() as Array<{ name: string }>;
+  if (!variantColumns.some((column) => column.name === 'strength')) {
+    db.exec('ALTER TABLE variants ADD COLUMN strength TEXT');
+  }
+  if (!variantColumns.some((column) => column.name === 'dosage_form')) {
+    db.exec('ALTER TABLE variants ADD COLUMN dosage_form TEXT');
+  }
+  if (!syncStateColumns.some((column) => column.name === 'bootstrap_at')) {
+    db.exec('ALTER TABLE sync_state ADD COLUMN bootstrap_at TEXT');
+  }
   if (!salesColumns.some((column) => column.name === 'amount_tendered_minor')) {
     db.exec('ALTER TABLE sales ADD COLUMN amount_tendered_minor INTEGER');
   }
@@ -234,7 +254,7 @@ function openDatabase() {
         'INSERT OR IGNORE INTO products (client_id, name, strength, dosage_form, is_active) VALUES (?, ?, ?, ?, 1)',
       );
       const variantInsert = db.prepare(
-        'INSERT OR IGNORE INTO variants (client_id, product_client_id, name, barcode, stock_quantity, minimum_price_minor, mrp_minor, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, 1)',
+        'INSERT OR IGNORE INTO variants (client_id, product_client_id, name, strength, dosage_form, barcode, stock_quantity, minimum_price_minor, mrp_minor, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)',
       );
       const unitInsert = db.prepare(
         'INSERT OR IGNORE INTO variant_units (client_id, variant_client_id, name, qty_in_base, price_minor, is_sellable, is_default) VALUES (?, ?, ?, ?, ?, 1, ?)',
@@ -247,6 +267,8 @@ function openDatabase() {
           variantId,
           productId,
           `${medicine[0]} ${medicine[1]}`,
+          medicine[1],
+          medicine[2],
           `88000000000${index + 1}`,
           120,
           300,
@@ -283,6 +305,340 @@ const createWindow = () => {
     );
   }
 };
+
+type BootstrapRow = Record<string, string | number | boolean | null>;
+type BootstrapSnapshot = {
+  schema_version: number;
+  settings: Record<string, string>;
+  products: BootstrapRow[];
+  variants: BootstrapRow[];
+  units: BootstrapRow[];
+  batches: BootstrapRow[];
+  suppliers: BootstrapRow[];
+  customers: BootstrapRow[];
+  banks: BootstrapRow[];
+};
+
+function toSqliteBindings(row: BootstrapRow) {
+  return Object.fromEntries(
+    Object.entries(row).map(([key, value]) => [
+      key,
+      typeof value === 'boolean' ? Number(value) : value,
+    ]),
+  );
+}
+
+function readSyncConfig() {
+  if (!database) throw new Error('Local database is not ready');
+  const rows = database
+    .prepare('SELECT key, value FROM app_config WHERE key IN (?, ?)')
+    .all('api_base_url', 'device_token_encrypted') as Array<{
+    key: string;
+    value: string;
+  }>;
+  const config = Object.fromEntries(rows.map((row) => [row.key, row.value]));
+  if (!config.api_base_url || !config.device_token_encrypted) return null;
+  if (!safeStorage.isEncryptionAvailable()) {
+    throw new Error('OS secure storage is unavailable on this device');
+  }
+  return {
+    apiBaseUrl: config.api_base_url,
+    token: safeStorage.decryptString(
+      Buffer.from(config.device_token_encrypted, 'base64'),
+    ),
+  };
+}
+
+function applyBootstrap(snapshot: BootstrapSnapshot) {
+  if (!database) throw new Error('Local database is not ready');
+  const transaction = database.transaction(() => {
+    const state = database!
+      .prepare('SELECT bootstrap_at FROM sync_state WHERE id = 1')
+      .get() as { bootstrap_at: string | null };
+    const pending = database!
+      .prepare(
+        "SELECT COUNT(*) AS count FROM outbox WHERE state IN ('queued', 'sending', 'conflict')",
+      )
+      .get() as { count: number };
+    const hasLocalWork = pending.count > 0;
+    const isInitialBootstrap = state.bootstrap_at === null;
+    const applyServerBalances = isInitialBootstrap && !hasLocalWork;
+
+    if (applyServerBalances) {
+      const localSales = database!
+        .prepare('SELECT COUNT(*) AS count FROM sales')
+        .get() as { count: number };
+      if (localSales.count === 0) {
+        database!
+          .prepare("DELETE FROM variants WHERE client_id LIKE 'seed-%'")
+          .run();
+        database!
+          .prepare("DELETE FROM products WHERE client_id LIKE 'seed-%'")
+          .run();
+      }
+    }
+
+    const existingVariant = database!.prepare(
+      'SELECT 1 FROM variants WHERE client_id = ?',
+    );
+    const insertProduct = database!.prepare(`
+      INSERT INTO products (server_id, client_id, name, strength, dosage_form, is_active, updated_at)
+      VALUES (@server_id, @client_id, @name, @strength, @dosage_form, @is_active, @updated_at)
+      ON CONFLICT(client_id) DO UPDATE SET
+        server_id = excluded.server_id, name = excluded.name,
+        strength = excluded.strength, dosage_form = excluded.dosage_form,
+        is_active = excluded.is_active, updated_at = excluded.updated_at
+    `);
+    const insertVariant = database!.prepare(`
+      INSERT INTO variants (
+        server_id, client_id, product_client_id, name, strength, dosage_form,
+        barcode, stock_quantity, minimum_price_minor, mrp_minor, is_active, updated_at
+      ) VALUES (
+        @server_id, @client_id, @product_client_id, @name, @strength, @dosage_form,
+        @barcode, @stock_quantity, @minimum_price_minor, @mrp_minor, @is_active, @updated_at
+      )
+      ON CONFLICT(client_id) DO UPDATE SET
+        server_id = excluded.server_id,
+        product_client_id = excluded.product_client_id,
+        name = excluded.name, strength = excluded.strength,
+        dosage_form = excluded.dosage_form,
+        minimum_price_minor = excluded.minimum_price_minor,
+        mrp_minor = excluded.mrp_minor, is_active = excluded.is_active,
+        updated_at = excluded.updated_at,
+        stock_quantity = CASE WHEN @apply_stock = 1
+          THEN excluded.stock_quantity ELSE variants.stock_quantity END
+    `);
+    const insertUnit = database!.prepare(`
+      INSERT INTO variant_units (
+        server_id, client_id, variant_client_id, name, qty_in_base, price_minor,
+        is_sellable, is_default
+      ) VALUES (
+        @server_id, @client_id, @variant_client_id, @name, @qty_in_base, @price_minor,
+        @is_sellable, @is_default
+      )
+      ON CONFLICT(client_id) DO UPDATE SET
+        server_id = excluded.server_id, variant_client_id = excluded.variant_client_id,
+        name = excluded.name, qty_in_base = excluded.qty_in_base,
+        price_minor = excluded.price_minor, is_sellable = excluded.is_sellable,
+        is_default = excluded.is_default
+    `);
+    const insertBatch = database!.prepare(`
+      INSERT INTO batches (
+        server_id, client_id, variant_client_id, batch_no, expiry_date,
+        cost_price_minor, quantity, source_receipt
+      ) VALUES (
+        @server_id, @client_id, @variant_client_id, @batch_no, @expiry_date,
+        @cost_price_minor, @quantity, @source_receipt
+      )
+      ON CONFLICT(client_id) DO UPDATE SET
+        server_id = excluded.server_id, variant_client_id = excluded.variant_client_id,
+        batch_no = excluded.batch_no, expiry_date = excluded.expiry_date,
+        cost_price_minor = excluded.cost_price_minor,
+        quantity = CASE WHEN @apply_stock = 1
+          THEN excluded.quantity ELSE batches.quantity END
+    `);
+    const insertSupplier = database!.prepare(`
+      INSERT INTO suppliers (server_id, client_id, name, phone, address, is_active)
+      VALUES (@server_id, @client_id, @name, @phone, @address, @is_active)
+      ON CONFLICT(client_id) DO UPDATE SET
+        server_id = excluded.server_id, name = excluded.name,
+        phone = excluded.phone, address = excluded.address,
+        is_active = excluded.is_active
+    `);
+    const insertCustomer = database!.prepare(`
+      INSERT INTO customers (
+        server_id, client_id, name, phone, address, due_balance_minor, is_active
+      ) VALUES (
+        @server_id, @client_id, @name, @phone, @address, @due_balance_minor, @is_active
+      )
+      ON CONFLICT(client_id) DO UPDATE SET
+        server_id = excluded.server_id, name = excluded.name,
+        phone = excluded.phone, address = excluded.address,
+        is_active = excluded.is_active,
+        due_balance_minor = CASE WHEN @apply_balance = 1
+          THEN excluded.due_balance_minor ELSE customers.due_balance_minor END
+    `);
+    const insertBank = database!.prepare(`
+      INSERT INTO banks (server_id, client_id, name, is_active)
+      VALUES (@server_id, @client_id, @name, @is_active)
+      ON CONFLICT(client_id) DO UPDATE SET name = excluded.name, is_active = excluded.is_active
+    `);
+
+    for (const product of snapshot.products) {
+      insertProduct.run(toSqliteBindings(product));
+    }
+    const newVariants = new Set<string>();
+    for (const variant of snapshot.variants) {
+      const clientId = String(variant.client_id);
+      if (!existingVariant.get(clientId)) newVariants.add(clientId);
+      insertVariant.run({
+        ...toSqliteBindings(variant),
+        apply_stock:
+          applyServerBalances || !existingVariant.get(clientId) ? 1 : 0,
+      });
+    }
+    for (const unit of snapshot.units) {
+      insertUnit.run(toSqliteBindings(unit));
+    }
+    for (const batch of snapshot.batches) {
+      const applyStock =
+        applyServerBalances || newVariants.has(String(batch.variant_client_id));
+      insertBatch.run({
+        ...toSqliteBindings(batch),
+        apply_stock: applyStock ? 1 : 0,
+      });
+    }
+    for (const supplier of snapshot.suppliers) {
+      insertSupplier.run(toSqliteBindings(supplier));
+    }
+    for (const customer of snapshot.customers) {
+      insertCustomer.run({
+        ...toSqliteBindings(customer),
+        apply_balance: applyServerBalances ? 1 : 0,
+      });
+    }
+    for (const bank of snapshot.banks) {
+      insertBank.run(toSqliteBindings(bank));
+    }
+    database!
+      .prepare(`
+        INSERT INTO app_config (key, value) VALUES ('server_settings_json', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      `)
+      .run(JSON.stringify(snapshot.settings));
+
+    const now = new Date().toISOString();
+    database!
+      .prepare(`
+        UPDATE sync_state SET last_sync_at = ?, bootstrap_at = COALESCE(bootstrap_at, ?),
+          account_subject = 'desktop-device' WHERE id = 1
+      `)
+      .run(now, now);
+  });
+  transaction();
+}
+
+async function syncBootstrap() {
+  const config = readSyncConfig();
+  if (!config)
+    throw new Error('Pair this desktop with the pharmacy server first');
+  if (!net.isOnline()) throw new Error('No internet connection is available');
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20000);
+  try {
+    const response = await fetch(
+      `${config.apiBaseUrl}/desktop-sync/v1/bootstrap`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${config.token}` },
+        signal: controller.signal,
+      },
+    );
+    if (!response.ok) {
+      const message = await response.text();
+      throw new Error(
+        `Server sync failed (${response.status}): ${message.slice(0, 300)}`,
+      );
+    }
+    const snapshot = (await response.json()) as BootstrapSnapshot;
+    if (
+      snapshot.schema_version !== 1 ||
+      !Array.isArray(snapshot.products) ||
+      !Array.isArray(snapshot.variants) ||
+      !Array.isArray(snapshot.units) ||
+      !Array.isArray(snapshot.batches) ||
+      !Array.isArray(snapshot.suppliers) ||
+      !Array.isArray(snapshot.customers) ||
+      !Array.isArray(snapshot.banks)
+    ) {
+      throw new Error('Server returned an unsupported bootstrap response');
+    }
+    applyBootstrap(snapshot);
+    return { connected: true, syncedAt: new Date().toISOString() };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function normalizeApiBaseUrl(value: string) {
+  const apiBaseUrl = value.trim().replace(/\/+$/, '');
+  let url: URL;
+  try {
+    url = new URL(apiBaseUrl);
+  } catch {
+    throw new Error('Enter a valid server URL');
+  }
+  const localHost = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (
+    (url.protocol !== 'https:' && !(localHost && url.protocol === 'http:')) ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    throw new Error(
+      'Use an HTTPS server URL (HTTP is allowed only on localhost)',
+    );
+  }
+  return apiBaseUrl;
+}
+
+async function requestJson(
+  url: string,
+  init: RequestInit,
+  action: string,
+): Promise<Record<string, unknown>> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20000);
+  try {
+    let response: Response;
+    try {
+      response = await fetch(url, { ...init, signal: controller.signal });
+    } catch (error) {
+      const origin = new URL(url).origin;
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw new Error(`${action} timed out while contacting ${origin}`);
+      }
+      throw new Error(
+        `${action} could not reach the backend at ${origin}. Check that the backend is running and the server URL is correct.`,
+      );
+    }
+    const text = await response.text();
+    let result: unknown = null;
+    if (text) {
+      try {
+        result = JSON.parse(text) as unknown;
+      } catch {
+        result = text;
+      }
+    }
+    if (!response.ok) {
+      const bodyMessage =
+        typeof result === 'object' && result !== null && 'message' in result
+          ? result.message
+          : null;
+      const message = Array.isArray(bodyMessage)
+        ? bodyMessage.join(' ')
+        : typeof bodyMessage === 'string'
+          ? bodyMessage
+          : typeof result === 'string'
+            ? result.slice(0, 300)
+            : `${action} failed (${response.status})`;
+      throw new Error(message);
+    }
+    if (
+      typeof result !== 'object' ||
+      result === null ||
+      Array.isArray(result)
+    ) {
+      throw new Error(`${action} returned an invalid response`);
+    }
+    return result as Record<string, unknown>;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
 // This method will be called when Electron has finished
 // initialization and is ready to create browser windows.
@@ -333,6 +689,14 @@ ipcMain.handle('desktop:get-status', () => {
       "SELECT SUM(CASE WHEN state IN ('queued','sending') THEN 1 ELSE 0 END) AS pending, SUM(CASE WHEN state = 'conflict' THEN 1 ELSE 0 END) AS conflicts FROM outbox",
     )
     .get() as { pending: number | null; conflicts: number | null };
+  const configRows = database
+    .prepare('SELECT key, value FROM app_config WHERE key IN (?, ?, ?)')
+    .all('api_base_url', 'device_token_encrypted', 'device_role') as Array<{
+    key: string;
+    value: string;
+  }>;
+  const configuredKeys = new Set(configRows.map((row) => row.key));
+  const deviceRole = configRows.find((row) => row.key === 'device_role')?.value;
   return {
     databaseReady: true,
     databasePath: path.join(app.getPath('userData'), 'pharmacy.sqlite'),
@@ -341,8 +705,131 @@ ipcMain.handle('desktop:get-status', () => {
     lastSyncAt: syncState.last_sync_at,
     pendingCount: outboxCounts.pending ?? 0,
     conflictCount: outboxCounts.conflicts ?? 0,
+    role:
+      deviceRole === 'owner' || deviceRole === 'cashier' ? deviceRole : null,
+    configured:
+      configuredKeys.has('api_base_url') &&
+      configuredKeys.has('device_token_encrypted'),
+    connected:
+      configuredKeys.has('api_base_url') &&
+      configuredKeys.has('device_token_encrypted') &&
+      syncState.last_sync_at !== null,
+    online: net.isOnline(),
   };
 });
+
+ipcMain.handle('desktop:login-and-pair', async (_event, payload: unknown) => {
+  if (!database) throw new Error('Local database is not ready');
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('Enter your email and password');
+  }
+  if (!('email' in payload) || !('password' in payload)) {
+    throw new Error('Enter your email and password');
+  }
+  const input = payload as { email: unknown; password: unknown };
+  if (typeof input.email !== 'string' || typeof input.password !== 'string') {
+    throw new Error('Enter a valid email and password');
+  }
+  if (!input.email.trim() || !input.password) {
+    throw new Error('Email and password are required');
+  }
+  const apiBaseUrl = normalizeApiBaseUrl(
+    process.env.API_BASE_URL ?? 'http://localhost:3006',
+  );
+  if (!net.isOnline()) throw new Error('Connect to the internet to sign in');
+  if (!safeStorage.isEncryptionAvailable()) {
+    throw new Error('OS secure storage is unavailable on this device');
+  }
+  const login = await requestJson(
+    `${apiBaseUrl}/auth/login`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: input.email.trim(),
+        password: input.password,
+      }),
+    },
+    'Login',
+  );
+  if (typeof login.access_token !== 'string') {
+    throw new Error('Backend login did not return an access token');
+  }
+  const syncState = database
+    .prepare('SELECT device_uuid FROM sync_state WHERE id = 1')
+    .get() as { device_uuid: string };
+  const pairedDevice = await requestJson(
+    `${apiBaseUrl}/desktop-sync/v1/devices`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${login.access_token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        device_uuid: syncState.device_uuid,
+        name: `Pharmacy Desktop ${syncState.device_uuid.slice(0, 8)}`,
+      }),
+    },
+    'Device pairing',
+  );
+  if (
+    typeof pairedDevice.token !== 'string' ||
+    !/^dsk_[a-f0-9]{64}$/i.test(pairedDevice.token)
+  ) {
+    throw new Error('Device pairing returned an invalid token');
+  }
+  if (pairedDevice.role !== 'owner' && pairedDevice.role !== 'cashier') {
+    throw new Error('Device pairing returned an invalid account role');
+  }
+  const encryptedToken = safeStorage
+    .encryptString(pairedDevice.token)
+    .toString('base64');
+  database
+    .prepare(`
+      INSERT INTO app_config (key, value) VALUES ('api_base_url', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `)
+    .run(apiBaseUrl);
+  database
+    .prepare(`
+      INSERT INTO app_config (key, value) VALUES ('device_token_encrypted', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `)
+    .run(encryptedToken);
+  database
+    .prepare(`
+      INSERT INTO app_config (key, value) VALUES ('device_role', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `)
+    .run(pairedDevice.role);
+  return syncBootstrap();
+});
+
+ipcMain.handle('desktop:sync-now', () => syncBootstrap());
+
+ipcMain.handle('desktop:forget-device-credentials', () => {
+  if (!database) throw new Error('Local database is not ready');
+  database
+    .prepare(
+      "DELETE FROM app_config WHERE key IN ('api_base_url', 'device_token_encrypted', 'device_role')",
+    )
+    .run();
+  database
+    .prepare('UPDATE sync_state SET last_sync_at = NULL WHERE id = 1')
+    .run();
+  return { forgotten: true };
+});
+
+function requireOwnerDevice() {
+  if (!database) throw new Error('Local database is not ready');
+  const row = database
+    .prepare("SELECT value FROM app_config WHERE key = 'device_role'")
+    .get() as { value: string } | undefined;
+  if (row?.value !== 'owner') {
+    throw new Error('Only an owner device can perform this action');
+  }
+}
 
 ipcMain.handle('desktop:search', (_event, query: unknown) => {
   if (!database) throw new Error('Local database is not ready');
@@ -350,23 +837,60 @@ ipcMain.handle('desktop:search', (_event, query: unknown) => {
   const where = search
     ? `AND (
         v.name LIKE ? OR p.name LIKE ? OR v.barcode LIKE ?
+        OR v.strength LIKE ? OR v.dosage_form LIKE ?
         OR EXISTS (
           SELECT 1 FROM barcodes b
           WHERE b.variant_client_id = v.client_id AND b.code LIKE ?
         )
       )`
     : '';
+  const ordering = search
+    ? `ORDER BY
+        CASE
+          WHEN p.name COLLATE NOCASE = ? THEN 0
+          WHEN p.name LIKE ? THEN 1
+          WHEN p.name LIKE ? THEN 2
+          ELSE 3
+        END,
+        CASE
+          WHEN COALESCE(v.stock_quantity, 0) > 0 AND EXISTS (
+            SELECT 1 FROM variant_units u
+            WHERE u.variant_client_id = v.client_id
+              AND u.is_sellable = 1 AND u.price_minor IS NOT NULL
+          ) THEN 0
+          WHEN EXISTS (
+            SELECT 1 FROM variant_units u
+            WHERE u.variant_client_id = v.client_id
+              AND u.is_sellable = 1 AND u.price_minor IS NOT NULL
+          ) THEN 1
+          ELSE 2
+        END,
+        p.name COLLATE NOCASE, v.name COLLATE NOCASE`
+    : 'ORDER BY p.name COLLATE NOCASE, v.name COLLATE NOCASE';
   const term = `%${search}%`;
-  const params = search ? [term, term, term, term] : [];
+  const params = search
+    ? [term, term, term, term, term, term, search, `${search}%`, term]
+    : [];
   const rows = database
     .prepare(`
-    SELECT v.client_id, v.name, v.barcode, v.stock_quantity,
+    SELECT v.client_id,
+           CASE
+             WHEN NULLIF(trim(p.name), '') IS NOT NULL THEN
+               trim(p.name) || CASE
+                 WHEN NULLIF(trim(COALESCE(NULLIF(trim(v.strength), ''), p.strength)), '') IS NULL THEN ''
+                 ELSE ' ' || trim(COALESCE(NULLIF(trim(v.strength), ''), p.strength))
+               END
+             ELSE v.name
+           END AS name,
+           v.barcode, v.stock_quantity,
            v.minimum_price_minor, v.mrp_minor,
-           p.strength, p.dosage_form
+           COALESCE(NULLIF(trim(v.strength), ''), p.strength) AS strength,
+           COALESCE(NULLIF(trim(v.dosage_form), ''), p.dosage_form) AS dosage_form
     FROM variants v
     LEFT JOIN products p ON p.client_id = v.product_client_id
     WHERE v.is_active = 1 ${where}
-    ORDER BY v.name LIMIT 30
+    ${ordering}
+    LIMIT 20
   `)
     .all(...params) as Array<Record<string, unknown>>;
   return rows.map((row) => ({
@@ -374,7 +898,8 @@ ipcMain.handle('desktop:search', (_event, query: unknown) => {
     units: database!
       .prepare(`
       SELECT client_id, name, qty_in_base, price_minor, is_sellable, is_default
-      FROM variant_units WHERE variant_client_id = ? AND is_sellable = 1
+      FROM variant_units
+      WHERE variant_client_id = ? AND is_sellable = 1 AND price_minor IS NOT NULL
       ORDER BY is_default DESC, name
     `)
       .all(row.client_id),
@@ -395,9 +920,19 @@ ipcMain.handle('desktop:list-favourites', () => {
         ORDER BY sold DESC
         LIMIT 18
       )
-      SELECT v.client_id, v.name, v.barcode, v.stock_quantity,
+      SELECT v.client_id,
+             CASE
+               WHEN NULLIF(trim(p.name), '') IS NOT NULL THEN
+                 trim(p.name) || CASE
+                   WHEN NULLIF(trim(COALESCE(NULLIF(trim(v.strength), ''), p.strength)), '') IS NULL THEN ''
+                   ELSE ' ' || trim(COALESCE(NULLIF(trim(v.strength), ''), p.strength))
+                 END
+               ELSE v.name
+             END AS name,
+             v.barcode, v.stock_quantity,
              v.minimum_price_minor, v.mrp_minor,
-             p.strength, p.dosage_form
+             COALESCE(NULLIF(trim(v.strength), ''), p.strength) AS strength,
+             COALESCE(NULLIF(trim(v.dosage_form), ''), p.dosage_form) AS dosage_form
       FROM favourites f
       JOIN variants v ON v.client_id = f.variant_client_id
       LEFT JOIN products p ON p.client_id = v.product_client_id
@@ -1412,6 +1947,7 @@ ipcMain.handle('desktop:return-sale', (_event, payload: unknown) => {
 
 ipcMain.handle('desktop:void-sale', (_event, payload: unknown) => {
   if (!database) throw new Error('Local database is not ready');
+  requireOwnerDevice();
   const input = payload as {
     sale_id: string;
     reason: string;
@@ -1697,6 +2233,7 @@ ipcMain.handle('desktop:get-sale', (_event, saleId: unknown) => {
 
 ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
   if (!database) throw new Error('Local database is not ready');
+  requireOwnerDevice();
   const input = payload as {
     source_type?: 'supplier' | 'borrow' | 'uncounted_old';
     source_name?: string;
@@ -1716,7 +2253,12 @@ ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
       unit_cost: number;
       batch_no?: string;
       expiry_date?: string;
-      sell_prices?: Array<{ unit_id: string; price_minor: number }>;
+      sell_prices?: Array<{
+        unit_id?: string;
+        unit_name?: string;
+        qty_in_base?: number;
+        price_minor: number;
+      }>;
       minimum_price_minor?: number | null;
       mrp_minor?: number | null;
     }>;
@@ -1797,6 +2339,7 @@ ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
         input.note?.trim() || null,
       );
 
+    let savedUnitClientId: string | null = null;
     for (const item of input.items) {
       if (
         !Number.isSafeInteger(item.quantity) ||
@@ -1831,11 +2374,35 @@ ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
       }
       for (const price of item.sell_prices ?? []) {
         if (
-          !price.unit_id ||
           !Number.isSafeInteger(price.price_minor) ||
-          price.price_minor < 0
+          price.price_minor < 0 ||
+          (price.unit_id !== undefined && !price.unit_id.trim()) ||
+          (price.unit_id === undefined &&
+            (!price.unit_name?.trim() ||
+              !Number.isSafeInteger(price.qty_in_base) ||
+              (price.qty_in_base ?? 0) <= 0))
         ) {
           throw new Error(`Invalid selling price for ${item.name}`);
+        }
+        const existingMinimum = database!
+          .prepare(
+            'SELECT minimum_price_minor FROM variants WHERE client_id = ?',
+          )
+          .get(item.variant_id) as
+          | { minimum_price_minor: number | null }
+          | undefined;
+        const minimumPrice =
+          item.minimum_price_minor === undefined
+            ? existingMinimum?.minimum_price_minor
+            : item.minimum_price_minor;
+        if (
+          minimumPrice !== null &&
+          minimumPrice !== undefined &&
+          price.price_minor < minimumPrice
+        ) {
+          throw new Error(
+            `Selling price for ${item.name} is below its configured minimum`,
+          );
         }
       }
       const baseQuantity = item.quantity * item.qty_in_base;
@@ -1865,15 +2432,72 @@ ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
         )
         .run(baseQuantity, item.variant_id);
       for (const price of item.sell_prices ?? []) {
-        const update = database!
-          .prepare(
-            'UPDATE variant_units SET price_minor = ? WHERE client_id = ? AND variant_client_id = ?',
-          )
-          .run(price.price_minor, price.unit_id, item.variant_id);
-        if (update.changes !== 1) {
-          throw new Error(
-            `Could not update the selling price for ${item.name}`,
-          );
+        if (price.unit_id) {
+          const update = database!
+            .prepare(
+              'UPDATE variant_units SET price_minor = ?, is_sellable = 1 WHERE client_id = ? AND variant_client_id = ?',
+            )
+            .run(price.price_minor, price.unit_id, item.variant_id);
+          if (update.changes !== 1) {
+            throw new Error(
+              `Could not update the selling price for ${item.name}`,
+            );
+          }
+          savedUnitClientId = price.unit_id;
+        } else {
+          const unitName = price.unit_name!.trim();
+          const unitQuantity = price.qty_in_base!;
+          const existingUnit = database!
+            .prepare(
+              'SELECT client_id FROM variant_units WHERE variant_client_id = ? AND lower(name) = lower(?)',
+            )
+            .get(item.variant_id, unitName) as
+            | { client_id: string }
+            | undefined;
+          const unitOfSameSize =
+            existingUnit ??
+            (unitQuantity === 1
+              ? (database!
+                  .prepare(
+                    'SELECT client_id FROM variant_units WHERE variant_client_id = ? AND qty_in_base = 1 LIMIT 1',
+                  )
+                  .get(item.variant_id) as { client_id: string } | undefined)
+              : undefined);
+          const unitClientId = unitOfSameSize?.client_id ?? randomUUID();
+          if (unitOfSameSize) {
+            database!
+              .prepare(
+                'UPDATE variant_units SET name = ?, qty_in_base = ?, price_minor = ?, is_sellable = 1 WHERE client_id = ? AND variant_client_id = ?',
+              )
+              .run(
+                unitName,
+                unitQuantity,
+                price.price_minor,
+                unitClientId,
+                item.variant_id,
+              );
+          } else {
+            database!
+              .prepare(`
+                INSERT INTO variant_units (
+                  client_id, variant_client_id, name, qty_in_base,
+                  price_minor, is_sellable, is_default
+                ) VALUES (?, ?, ?, ?, ?, 1, 0)
+              `)
+              .run(
+                unitClientId,
+                item.variant_id,
+                unitName,
+                unitQuantity,
+                price.price_minor,
+              );
+          }
+          database!
+            .prepare(
+              'UPDATE variant_units SET is_default = CASE WHEN client_id = ? THEN 1 ELSE 0 END WHERE variant_client_id = ?',
+            )
+            .run(unitClientId, item.variant_id);
+          savedUnitClientId = unitClientId;
         }
       }
       if (item.minimum_price_minor !== undefined) {
@@ -1945,6 +2569,11 @@ ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
         receiptId,
         new Date().toISOString(),
       );
-    return { client_id: receiptId, receipt_reference: reference, total };
+    return {
+      client_id: receiptId,
+      receipt_reference: reference,
+      total,
+      unit_client_id: savedUnitClientId,
+    };
   })();
 });

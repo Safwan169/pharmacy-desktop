@@ -8,11 +8,30 @@ export type DesktopStatus = {
   lastSyncAt: string | null;
   pendingCount: number;
   conflictCount: number;
+  role: 'owner' | 'cashier' | null;
+  configured: boolean;
+  connected: boolean;
+  online: boolean;
 };
+
+export interface DesktopSyncApi {
+  getStatus(): Promise<DesktopStatus>;
+  loginAndPair(payload: unknown): Promise<{
+    connected: boolean;
+    syncedAt: string;
+  }>;
+  forgetCredentials(): Promise<{ forgotten: true }>;
+  syncNow(): Promise<{ connected: boolean; syncedAt: string }>;
+}
 
 contextBridge.exposeInMainWorld('pharmacyDesktop', {
   getStatus: (): Promise<DesktopStatus> =>
     ipcRenderer.invoke('desktop:get-status'),
+  loginAndPair: (payload: unknown) =>
+    ipcRenderer.invoke('desktop:login-and-pair', payload),
+  forgetCredentials: () =>
+    ipcRenderer.invoke('desktop:forget-device-credentials'),
+  syncNow: () => ipcRenderer.invoke('desktop:sync-now'),
   search: (query: string) => ipcRenderer.invoke('desktop:search', query),
   listFavourites: () => ipcRenderer.invoke('desktop:list-favourites'),
   listBanks: () => ipcRenderer.invoke('desktop:list-banks'),

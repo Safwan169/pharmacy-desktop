@@ -20,13 +20,20 @@ const links: Array<{
 
 export function Sidebar({
   current,
+  role,
   compact = false,
   onNavigate,
 }: {
   current: DesktopScreen;
+  role: 'owner' | 'cashier';
   compact?: boolean;
   onNavigate: (screen: DesktopScreen) => void;
 }) {
+  const visibleLinks =
+    role === 'owner'
+      ? links
+      : links.filter(({ screen }) => screen !== 'Receive stock');
+
   return (
     <aside className={compact ? 'sidebar sidebar-compact' : 'sidebar'}>
       <div className="brand">
@@ -36,7 +43,7 @@ export function Sidebar({
         {!compact && <span>My Pharmacy</span>}
       </div>
       <nav aria-label="Main navigation">
-        {links.map(({ screen, label, icon: Icon }) => {
+        {visibleLinks.map(({ screen, label, icon: Icon }) => {
           const active = screen === current;
           return (
             <button
