@@ -2503,6 +2503,12 @@ label input:focus {
   opacity: 0.4;
 }
 
+.basket-stock-warning {
+  margin: 6px 0 0;
+  color: var(--warning);
+  font-size: 11px;
+}
+
 .basket-key-hint {
   margin: 0;
   border-bottom: 1px solid var(--border);

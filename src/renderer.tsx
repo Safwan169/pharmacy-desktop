@@ -336,6 +336,7 @@ function Counter() {
   const [receipt, setReceipt] = useState<ReceiptSnapshot | null>(null);
   const [stockInLine, setStockInLine] = useState<BasketLine | null>(null);
   const [stockInAddsToBasket, setStockInAddsToBasket] = useState(false);
+  const [stockInPendingSaleQuantity, setStockInPendingSaleQuantity] = useState(0);
   const [priceSetupMedicine, setPriceSetupMedicine] = useState<Medicine | null>(
     null,
   );
@@ -474,9 +475,46 @@ function Counter() {
     if (soundOn) playAddTone();
   };
 
-  const openStockIn = (line: BasketLine, addToBasket = false) => {
+  const openStockIn = (
+    line: BasketLine,
+    addToBasket = false,
+    pendingSaleQuantity = 0,
+  ) => {
     setStockInLine(line);
     setStockInAddsToBasket(addToBasket);
+    setStockInPendingSaleQuantity(pendingSaleQuantity);
+  };
+
+  const increaseBasketQuantity = (line: BasketLine) => {
+    const nextQuantity = line.quantity + 1;
+    const availableQuantity = Math.floor(
+      line.stock_quantity / line.unit.qty_in_base,
+    );
+    if (nextQuantity > availableQuantity) {
+      const quantityToAdd = nextQuantity - availableQuantity;
+      if (availableQuantity > 0) {
+        setBasket((rows) =>
+          rows.map((row) =>
+            row === line
+              ? { ...row, quantity: availableQuantity }
+              : row,
+          ),
+        );
+      } else {
+        setBasket((rows) =>
+          rows.filter((row) => row.client_id !== line.client_id),
+        );
+        if (basket.length === 1) setCustomerPhone('');
+        setSelectedBasketId(null);
+      }
+      openStockIn(line, false, quantityToAdd);
+      return;
+    }
+    setBasket((rows) =>
+      rows.map((row) =>
+        row === line ? { ...row, quantity: nextQuantity } : row,
+      ),
+    );
   };
 
   const chooseMedicine = (medicine: Medicine, unit: Unit) => {
@@ -980,15 +1018,7 @@ function Counter() {
         setSelectedBasketId(null);
       } else if (event.key === '+' || event.key === '=') {
         event.preventDefault();
-        if (canAddUnit(selectedLine, selectedLine.unit)) {
-          setBasket((rows) =>
-            rows.map((line) =>
-              line === selectedLine
-                ? { ...line, quantity: line.quantity + 1 }
-                : line,
-            ),
-          );
-        }
+        increaseBasketQuantity(selectedLine);
       } else if (event.key === '-') {
         event.preventDefault();
         setBasket((rows) =>
@@ -1002,7 +1032,7 @@ function Counter() {
     };
     window.addEventListener('keydown', handleBasketKeyDown);
     return () => window.removeEventListener('keydown', handleBasketKeyDown);
-  }, [basket, selectedBasketId, canAddUnit]);
+  }, [basket, selectedBasketId, increaseBasketQuantity]);
 
   return (
     <div className="counter-layout">
@@ -1208,8 +1238,8 @@ function Counter() {
                       type="button"
                       className="favourite-tile"
                       key={medicine.client_id}
-                      disabled={!canAddUnit(medicine, unit)}
-                      onClick={() => addLine(medicine, unit)}
+                      disabled={!canChooseUnit(unit)}
+                      onClick={() => chooseMedicine(medicine, unit)}
                     >
                       <span className="favourite-tile-icon">
                         <Pill size={16} aria-hidden />
@@ -1347,7 +1377,7 @@ function Counter() {
                     size="sm"
                     variant="secondary"
                     className="basket-stock-in-button"
-                    onClick={() => openStockIn(line, true)}
+                    onClick={() => openStockIn(line)}
                   >
                     Stock in
                   </Button>
@@ -1387,16 +1417,7 @@ function Counter() {
                   <button
                     type="button"
                     aria-label="Increase quantity"
-                    disabled={!canAddUnit(line, line.unit)}
-                    onClick={() =>
-                      setBasket((rows) =>
-                        rows.map((row) =>
-                          row === line
-                            ? { ...row, quantity: row.quantity + 1 }
-                            : row,
-                        ),
-                      )
-                    }
+                    onClick={() => increaseBasketQuantity(line)}
                   >
                     <Plus size={14} aria-hidden />
                   </button>
@@ -1405,6 +1426,15 @@ function Counter() {
                   {formatMoney(line.quantity * (line.unit.price_minor ?? 0))}
                 </strong>
               </div>
+              {line.quantity * line.unit.qty_in_base > line.stock_quantity && (
+                <p className="basket-stock-warning">
+                  Only{' '}
+                  {Math.floor(
+                    line.stock_quantity / line.unit.qty_in_base,
+                  )}{' '}
+                  {line.unit.name} left in stock. Stock in more before checkout.
+                </p>
+              )}
             </div>
           ))}
           {!basket.length && (
@@ -1786,6 +1816,7 @@ function Counter() {
           onDismiss={() => {
             setStockInLine(null);
             setStockInAddsToBasket(false);
+            setStockInPendingSaleQuantity(0);
           }}
           onAdded={(quantity, receiptReference) => {
             const addedBaseQuantity = quantity * stockInLine.unit.qty_in_base;
@@ -1803,27 +1834,57 @@ function Counter() {
                   : medicine,
               ),
             );
-            setBasket((rows) =>
-              rows.map((line) =>
-                line.client_id === stockInLine.client_id
-                  ? {
-                      ...line,
-                      stock_quantity: updatedMedicine.stock_quantity,
-                    }
-                  : line,
-              ),
-            );
+            setBasket((rows) => {
+              const existingLine = rows.find(
+                (line) => line.client_id === stockInLine.client_id,
+              );
+              if (!existingLine && stockInPendingSaleQuantity > 0) {
+                const quantityToAdd = Math.min(
+                  stockInPendingSaleQuantity,
+                  Math.floor(
+                    updatedMedicine.stock_quantity /
+                      stockInLine.unit.qty_in_base,
+                  ),
+                );
+                return quantityToAdd > 0
+                  ? [
+                      ...rows,
+                      {
+                        ...stockInLine,
+                        stock_quantity: updatedMedicine.stock_quantity,
+                        quantity: quantityToAdd,
+                      },
+                    ]
+                  : rows;
+              }
+              return rows.map((line) => {
+                if (line.client_id !== stockInLine.client_id) return line;
+                const maxQuantity = Math.floor(
+                  updatedMedicine.stock_quantity / line.unit.qty_in_base,
+                );
+                const quantityToAdd = Math.min(
+                  stockInPendingSaleQuantity,
+                  Math.max(0, maxQuantity - line.quantity),
+                );
+                return {
+                  ...line,
+                  stock_quantity: updatedMedicine.stock_quantity,
+                  quantity: line.quantity + quantityToAdd,
+                };
+              });
+            });
             if (stockInAddsToBasket) {
               addLine(updatedMedicine, stockInLine.unit, quantity);
             }
             void refreshFavourites();
             setMessage(
-              stockInAddsToBasket
+              stockInAddsToBasket || stockInPendingSaleQuantity > 0
                 ? `Stock received locally and added to basket: ${receiptReference}`
                 : `Stock received locally: ${receiptReference}`,
             );
             setStockInLine(null);
             setStockInAddsToBasket(false);
+            setStockInPendingSaleQuantity(0);
           }}
         />
       )}
