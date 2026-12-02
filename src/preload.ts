@@ -6,6 +6,8 @@ export type DesktopStatus = {
   deviceUuid: string;
   pullCursor: string | null;
   lastSyncAt: string | null;
+  syncError: string | null;
+  outboxError: string | null;
   pendingCount: number;
   conflictCount: number;
   role: 'owner' | 'cashier' | null;
@@ -40,6 +42,10 @@ contextBridge.exposeInMainWorld('pharmacyDesktop', {
   collectDue: (payload: unknown) =>
     ipcRenderer.invoke('desktop:collect-due', payload),
   listSuppliers: () => ipcRenderer.invoke('desktop:list-suppliers'),
+  createSupplier: (payload: unknown) =>
+    ipcRenderer.invoke('desktop:create-supplier', payload),
+  deactivateSupplier: (payload: unknown) =>
+    ipcRenderer.invoke('desktop:deactivate-supplier', payload),
   saveHeld: (basket: unknown) =>
     ipcRenderer.invoke('desktop:save-held', basket),
   listHeld: () => ipcRenderer.invoke('desktop:list-held'),

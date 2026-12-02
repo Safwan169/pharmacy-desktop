@@ -27,6 +27,7 @@ function openDatabase() {
       device_uuid TEXT NOT NULL,
       pull_cursor TEXT,
       last_sync_at TEXT,
+      sync_error TEXT,
       account_subject TEXT,
       bootstrap_at TEXT
     );
@@ -76,6 +77,7 @@ function openDatabase() {
       client_id TEXT PRIMARY KEY, server_id INTEGER, invoice_reference TEXT,
       status TEXT NOT NULL DEFAULT 'local_pending', payment_method TEXT,
       customer_client_id TEXT, amount_tendered_minor INTEGER,
+      customer_phone_snapshot TEXT,
       change_minor INTEGER NOT NULL DEFAULT 0, bkash_trx_id TEXT, bank_name TEXT,
       gross_total_minor INTEGER NOT NULL,
       discount_minor INTEGER NOT NULL DEFAULT 0, paid_minor INTEGER NOT NULL DEFAULT 0,
@@ -115,6 +117,7 @@ function openDatabase() {
       supplier_client_id TEXT, supplier_invoice_no TEXT, received_at TEXT,
       total_cost_minor INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'local_pending',
       source_type TEXT NOT NULL DEFAULT 'supplier', source_name TEXT,
+      source_phone TEXT,
       paid_amount_minor INTEGER NOT NULL DEFAULT 0, paid_method TEXT, note TEXT
     );
     CREATE TABLE IF NOT EXISTS stock_receipt_items (
@@ -173,6 +176,9 @@ function openDatabase() {
   if (!syncStateColumns.some((column) => column.name === 'bootstrap_at')) {
     db.exec('ALTER TABLE sync_state ADD COLUMN bootstrap_at TEXT');
   }
+  if (!syncStateColumns.some((column) => column.name === 'sync_error')) {
+    db.exec('ALTER TABLE sync_state ADD COLUMN sync_error TEXT');
+  }
   if (!salesColumns.some((column) => column.name === 'amount_tendered_minor')) {
     db.exec('ALTER TABLE sales ADD COLUMN amount_tendered_minor INTEGER');
   }
@@ -186,6 +192,9 @@ function openDatabase() {
   }
   if (!salesColumns.some((column) => column.name === 'bank_name')) {
     db.exec('ALTER TABLE sales ADD COLUMN bank_name TEXT');
+  }
+  if (!salesColumns.some((column) => column.name === 'customer_phone_snapshot')) {
+    db.exec('ALTER TABLE sales ADD COLUMN customer_phone_snapshot TEXT');
   }
   if (!salesColumns.some((column) => column.name === 'voided_at')) {
     db.exec('ALTER TABLE sales ADD COLUMN voided_at TEXT');
@@ -216,6 +225,9 @@ function openDatabase() {
   if (!receiptColumns.some((column) => column.name === 'source_name')) {
     db.exec('ALTER TABLE stock_receipts ADD COLUMN source_name TEXT');
   }
+  if (!receiptColumns.some((column) => column.name === 'source_phone')) {
+    db.exec('ALTER TABLE stock_receipts ADD COLUMN source_phone TEXT');
+  }
   if (!receiptColumns.some((column) => column.name === 'paid_amount_minor')) {
     db.exec(
       'ALTER TABLE stock_receipts ADD COLUMN paid_amount_minor INTEGER NOT NULL DEFAULT 0',
@@ -236,59 +248,133 @@ function openDatabase() {
       randomUUID(),
     );
   }
+  db.prepare(
+    "UPDATE outbox SET state = 'queued' WHERE state = 'sending'",
+  ).run();
+  const supplierDeactivateConflicts = db
+    .prepare(`
+      SELECT command_id, related_entity_uuid, payload_json
+      FROM outbox
+      WHERE command_type = 'supplier.deactivate'
+        AND state = 'conflict'
+        AND error_reason = 'This desktop has not synced the supplier reference yet.'
+    `)
+    .all() as Array<{
+    command_id: string;
+    related_entity_uuid: string | null;
+    payload_json: string;
+  }>;
+  const supplierNameByClientId = db.prepare(
+    'SELECT name FROM suppliers WHERE client_id = ?',
+  );
+  const updateSupplierDeactivate = db.prepare(`
+    UPDATE outbox
+    SET payload_json = ?, state = 'queued', error_reason = NULL,
+      next_attempt_at = NULL
+    WHERE command_id = ?
+  `);
+  for (const command of supplierDeactivateConflicts) {
+    if (!command.related_entity_uuid) continue;
+    const supplier = supplierNameByClientId.get(command.related_entity_uuid) as
+      | { name: string }
+      | undefined;
+    if (!supplier) continue;
+    const payload = JSON.parse(command.payload_json) as Record<
+      string,
+      unknown
+    >;
+    updateSupplierDeactivate.run(
+      JSON.stringify({ ...payload, name: supplier.name }),
+      command.command_id,
+    );
+  }
 
-  const variantCount = db
-    .prepare('SELECT COUNT(*) AS count FROM variants')
-    .get() as { count: number };
-  if (variantCount.count === 0) {
-    const seed = db.transaction(() => {
-      const medicines = [
-        ['Napa Extra', '500mg', 'Tablet'],
-        ['Seclo', '20mg', 'Capsule'],
-        ['Monas', '10mg', 'Tablet'],
-        ['Fexo', '120mg', 'Tablet'],
-        ['ORS Saline', '500ml', 'Bottle'],
-        ['Ace', '125mg', 'Syrup'],
-      ];
-      const productInsert = db.prepare(
-        'INSERT OR IGNORE INTO products (client_id, name, strength, dosage_form, is_active) VALUES (?, ?, ?, ?, 1)',
-      );
-      const variantInsert = db.prepare(
-        'INSERT OR IGNORE INTO variants (client_id, product_client_id, name, strength, dosage_form, barcode, stock_quantity, minimum_price_minor, mrp_minor, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)',
-      );
-      const unitInsert = db.prepare(
-        'INSERT OR IGNORE INTO variant_units (client_id, variant_client_id, name, qty_in_base, price_minor, is_sellable, is_default) VALUES (?, ?, ?, ?, ?, 1, ?)',
-      );
-      medicines.forEach((medicine, index) => {
-        const productId = `seed-product-${index + 1}`;
-        const variantId = `seed-variant-${index + 1}`;
-        productInsert.run(productId, medicine[0], medicine[1], medicine[2]);
-        variantInsert.run(
-          variantId,
-          productId,
-          `${medicine[0]} ${medicine[1]}`,
-          medicine[1],
-          medicine[2],
-          `88000000000${index + 1}`,
-          120,
-          300,
-          500,
+  const demoCleanup = db
+    .prepare(
+      "SELECT 1 FROM schema_migrations WHERE id = 'remove-demo-seed-medicines-v1'",
+    )
+    .get();
+  if (!demoCleanup) {
+    const cleanup = db.transaction(() => {
+      const seeds = db
+        .prepare(
+          "SELECT client_id, product_client_id FROM variants WHERE client_id LIKE 'seed-variant-%'",
+        )
+        .all() as Array<{
+        client_id: string;
+        product_client_id: string | null;
+      }>;
+      const usage = db.prepare(`
+        SELECT
+          EXISTS (SELECT 1 FROM sale_items WHERE variant_client_id = @client_id)
+          OR EXISTS (SELECT 1 FROM stock_receipt_items WHERE variant_client_id = @client_id)
+          OR EXISTS (SELECT 1 FROM stock_movements WHERE variant_client_id = @client_id)
+          OR EXISTS (SELECT 1 FROM held_sales WHERE basket_json LIKE @search_id)
+          OR EXISTS (SELECT 1 FROM outbox WHERE payload_json LIKE @search_id) AS used
+      `);
+      for (const seed of seeds) {
+        const searchId = `%${seed.client_id}%`;
+        const referenced = usage.get({
+          client_id: seed.client_id,
+          search_id: searchId,
+        }) as { used: number };
+        if (referenced.used) {
+          db.prepare(
+            'UPDATE variants SET is_active = 0, stock_quantity = 0 WHERE client_id = ?',
+          ).run(seed.client_id);
+          db.prepare(
+            'UPDATE variant_units SET is_sellable = 0 WHERE variant_client_id = ?',
+          ).run(seed.client_id);
+          continue;
+        }
+        db.prepare('DELETE FROM variant_units WHERE variant_client_id = ?').run(
+          seed.client_id,
         );
-        unitInsert.run(`${variantId}-piece`, variantId, 'piece', 1, 500, 1);
-        unitInsert.run(`${variantId}-strip`, variantId, 'strip', 10, 4500, 0);
-      });
+        db.prepare('DELETE FROM batches WHERE variant_client_id = ?').run(
+          seed.client_id,
+        );
+        db.prepare('DELETE FROM barcodes WHERE variant_client_id = ?').run(
+          seed.client_id,
+        );
+        db.prepare('DELETE FROM variants WHERE client_id = ?').run(
+          seed.client_id,
+        );
+        if (seed.product_client_id?.startsWith('seed-product-')) {
+          const remaining = db
+            .prepare(
+              'SELECT 1 FROM variants WHERE product_client_id = ? LIMIT 1',
+            )
+            .get(seed.product_client_id);
+          if (!remaining) {
+            db.prepare('DELETE FROM products WHERE client_id = ?').run(
+              seed.product_client_id,
+            );
+          }
+        }
+      }
+      db.prepare(
+        "INSERT INTO schema_migrations (id, applied_at) VALUES ('remove-demo-seed-medicines-v1', ?)",
+      ).run(new Date().toISOString());
     });
-    seed();
+    cleanup();
   }
   return db;
 }
 
 const createWindow = () => {
+  const iconDirectory = app.isPackaged
+    ? process.resourcesPath
+    : app.getAppPath();
   const mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
     minWidth: 1024,
     minHeight: 700,
+    icon: path.join(
+      iconDirectory,
+      'assets',
+      process.platform === 'win32' ? 'pharmacy-icon.ico' : 'pharmacy-icon.png',
+    ),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -317,6 +403,29 @@ type BootstrapSnapshot = {
   suppliers: BootstrapRow[];
   customers: BootstrapRow[];
   banks: BootstrapRow[];
+};
+
+type OutboxCommand = {
+  command_id: string;
+  command_type: string;
+  command_version: number;
+  payload_json: string;
+  related_entity_uuid: string | null;
+  attempt_count: number;
+};
+
+type SyncCommandResult = {
+  command_id: string;
+  status: 'applied' | 'rejected';
+  retryable?: boolean;
+  message?: string;
+  result?: Record<string, unknown>;
+  entity_mappings?: SyncedEntityMapping[];
+};
+type SyncedEntityMapping = {
+  client_id: string;
+  entity_type: string;
+  server_id: number;
 };
 
 function toSqliteBindings(row: BootstrapRow) {
@@ -352,31 +461,13 @@ function readSyncConfig() {
 function applyBootstrap(snapshot: BootstrapSnapshot) {
   if (!database) throw new Error('Local database is not ready');
   const transaction = database.transaction(() => {
-    const state = database!
-      .prepare('SELECT bootstrap_at FROM sync_state WHERE id = 1')
-      .get() as { bootstrap_at: string | null };
     const pending = database!
       .prepare(
-        "SELECT COUNT(*) AS count FROM outbox WHERE state IN ('queued', 'sending', 'conflict')",
+        "SELECT COUNT(*) AS count FROM outbox WHERE state IN ('queued', 'sending')",
       )
       .get() as { count: number };
     const hasLocalWork = pending.count > 0;
-    const isInitialBootstrap = state.bootstrap_at === null;
-    const applyServerBalances = isInitialBootstrap && !hasLocalWork;
-
-    if (applyServerBalances) {
-      const localSales = database!
-        .prepare('SELECT COUNT(*) AS count FROM sales')
-        .get() as { count: number };
-      if (localSales.count === 0) {
-        database!
-          .prepare("DELETE FROM variants WHERE client_id LIKE 'seed-%'")
-          .run();
-        database!
-          .prepare("DELETE FROM products WHERE client_id LIKE 'seed-%'")
-          .run();
-      }
-    }
+    const applyServerBalances = !hasLocalWork;
 
     const existingVariant = database!.prepare(
       'SELECT 1 FROM variants WHERE client_id = ?',
@@ -443,7 +534,12 @@ function applyBootstrap(snapshot: BootstrapSnapshot) {
       ON CONFLICT(client_id) DO UPDATE SET
         server_id = excluded.server_id, name = excluded.name,
         phone = excluded.phone, address = excluded.address,
-        is_active = excluded.is_active
+        is_active = CASE WHEN EXISTS (
+          SELECT 1 FROM outbox
+          WHERE command_type = 'supplier.deactivate'
+            AND related_entity_uuid = suppliers.client_id
+            AND state IN ('queued', 'sending')
+        ) THEN suppliers.is_active ELSE excluded.is_active END
     `);
     const insertCustomer = database!.prepare(`
       INSERT INTO customers (
@@ -478,24 +574,120 @@ function applyBootstrap(snapshot: BootstrapSnapshot) {
       });
     }
     for (const unit of snapshot.units) {
-      insertUnit.run(toSqliteBindings(unit));
+      const byServerId = database!
+        .prepare('SELECT client_id FROM variant_units WHERE server_id = ?')
+        .get(unit.server_id) as { client_id: string } | undefined;
+      if (byServerId && byServerId.client_id !== unit.client_id) {
+        database!
+          .prepare(`
+            UPDATE variant_units SET server_id = ?, variant_client_id = ?,
+              name = ?, qty_in_base = ?, price_minor = ?,
+              is_sellable = ?, is_default = ?
+            WHERE client_id = ?
+          `)
+          .run(
+            unit.server_id,
+            unit.variant_client_id,
+            unit.name,
+            unit.qty_in_base,
+            unit.price_minor,
+            Number(unit.is_sellable),
+            Number(unit.is_default),
+            byServerId.client_id,
+          );
+      } else {
+        insertUnit.run(toSqliteBindings(unit));
+      }
     }
     for (const batch of snapshot.batches) {
       const applyStock =
         applyServerBalances || newVariants.has(String(batch.variant_client_id));
-      insertBatch.run({
-        ...toSqliteBindings(batch),
-        apply_stock: applyStock ? 1 : 0,
-      });
+      const byServerId = database!
+        .prepare('SELECT client_id FROM batches WHERE server_id = ?')
+        .get(batch.server_id) as { client_id: string } | undefined;
+      if (byServerId && byServerId.client_id !== batch.client_id) {
+        database!
+          .prepare(`
+            UPDATE batches SET server_id = ?, variant_client_id = ?,
+              batch_no = ?, expiry_date = ?, cost_price_minor = ?,
+              quantity = CASE WHEN ? = 1 THEN ? ELSE quantity END,
+              source_receipt = ?
+            WHERE client_id = ?
+          `)
+          .run(
+            batch.server_id,
+            batch.variant_client_id,
+            batch.batch_no,
+            batch.expiry_date,
+            batch.cost_price_minor,
+            applyStock ? 1 : 0,
+            batch.quantity,
+            batch.source_receipt,
+            byServerId.client_id,
+          );
+      } else {
+        insertBatch.run({
+          ...toSqliteBindings(batch),
+          apply_stock: applyStock ? 1 : 0,
+        });
+      }
     }
     for (const supplier of snapshot.suppliers) {
-      insertSupplier.run(toSqliteBindings(supplier));
+      const byServerId = database!
+        .prepare('SELECT client_id FROM suppliers WHERE server_id = ?')
+        .get(supplier.server_id) as { client_id: string } | undefined;
+      if (byServerId && byServerId.client_id !== supplier.client_id) {
+        database!
+          .prepare(`
+            UPDATE suppliers SET server_id = ?, name = ?, phone = ?,
+              address = ?, is_active = CASE WHEN EXISTS (
+                SELECT 1 FROM outbox
+                WHERE command_type = 'supplier.deactivate'
+                  AND related_entity_uuid = suppliers.client_id
+                  AND state IN ('queued', 'sending')
+              ) THEN is_active ELSE ? END
+            WHERE client_id = ?
+          `)
+          .run(
+            supplier.server_id,
+            supplier.name,
+            supplier.phone,
+            supplier.address,
+            Number(supplier.is_active),
+            byServerId.client_id,
+          );
+      } else {
+        insertSupplier.run(toSqliteBindings(supplier));
+      }
     }
     for (const customer of snapshot.customers) {
-      insertCustomer.run({
-        ...toSqliteBindings(customer),
-        apply_balance: applyServerBalances ? 1 : 0,
-      });
+      const byServerId = database!
+        .prepare('SELECT client_id FROM customers WHERE server_id = ?')
+        .get(customer.server_id) as { client_id: string } | undefined;
+      if (byServerId && byServerId.client_id !== customer.client_id) {
+        database!
+          .prepare(`
+            UPDATE customers SET server_id = ?, name = ?, phone = ?,
+              address = ?, is_active = ?,
+              due_balance_minor = CASE WHEN ? = 1 THEN ? ELSE due_balance_minor END
+            WHERE client_id = ?
+          `)
+          .run(
+            customer.server_id,
+            customer.name,
+            customer.phone,
+            customer.address,
+            Number(customer.is_active),
+            applyServerBalances ? 1 : 0,
+            customer.due_balance_minor,
+            byServerId.client_id,
+          );
+      } else {
+        insertCustomer.run({
+          ...toSqliteBindings(customer),
+          apply_balance: applyServerBalances ? 1 : 0,
+        });
+      }
     }
     for (const bank of snapshot.banks) {
       insertBank.run(toSqliteBindings(bank));
@@ -510,7 +702,13 @@ function applyBootstrap(snapshot: BootstrapSnapshot) {
     const now = new Date().toISOString();
     database!
       .prepare(`
-        UPDATE sync_state SET last_sync_at = ?, bootstrap_at = COALESCE(bootstrap_at, ?),
+        UPDATE sync_state SET last_sync_at = ?,
+          sync_error = (
+            SELECT error_reason FROM outbox
+            WHERE state = 'conflict'
+            ORDER BY local_sequence ASC LIMIT 1
+          ),
+          bootstrap_at = COALESCE(bootstrap_at, ?),
           account_subject = 'desktop-device' WHERE id = 1
       `)
       .run(now, now);
@@ -518,46 +716,285 @@ function applyBootstrap(snapshot: BootstrapSnapshot) {
   transaction();
 }
 
-async function syncBootstrap() {
-  const config = readSyncConfig();
-  if (!config)
-    throw new Error('Pair this desktop with the pharmacy server first');
-  if (!net.isOnline()) throw new Error('No internet connection is available');
+function updateSyncedEntity(mapping: SyncedEntityMapping) {
+  if (!database || !Number.isSafeInteger(mapping.server_id)) return;
+  const updates: Record<string, string> = {
+    customer: 'UPDATE customers SET server_id = ? WHERE client_id = ?',
+    supplier: 'UPDATE suppliers SET server_id = ? WHERE client_id = ?',
+    sale: 'UPDATE sales SET server_id = ? WHERE client_id = ?',
+    stock_receipt:
+      'UPDATE stock_receipts SET server_id = ? WHERE client_id = ?',
+    batch: 'UPDATE batches SET server_id = ? WHERE client_id = ?',
+    unit: 'UPDATE variant_units SET server_id = ? WHERE client_id = ?',
+  };
+  const statement = updates[mapping.entity_type];
+  if (statement) {
+    database.prepare(statement).run(mapping.server_id, mapping.client_id);
+  }
+}
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 20000);
+function applyOutboxResult(command: OutboxCommand, result: SyncCommandResult) {
+  if (!database) throw new Error('Local database is not ready');
+  if (result.status === 'applied') {
+    const mappings = result.entity_mappings ?? [];
+    for (const mapping of mappings) updateSyncedEntity(mapping);
+    const response = result.result ?? {};
+    if (command.command_type === 'sale.checkout') {
+      const saleMapping = mappings.find(
+        (mapping) => mapping.entity_type === 'sale',
+      );
+      database
+        .prepare(`
+          UPDATE sales SET server_id = ?, invoice_reference = ?, status = ?
+          WHERE client_id = ?
+        `)
+        .run(
+          saleMapping?.server_id ?? null,
+          typeof response.invoiceNumber === 'string'
+            ? response.invoiceNumber
+            : null,
+          typeof response.status === 'string' ? response.status : 'completed',
+          saleMapping?.client_id ?? command.related_entity_uuid,
+        );
+    } else if (command.command_type === 'sale.return') {
+      const payload = JSON.parse(command.payload_json) as {
+        client_id?: string;
+      };
+      const latestReturn = Array.isArray(response.returns)
+        ? response.returns[response.returns.length - 1]
+        : null;
+      if (
+        payload.client_id &&
+        latestReturn &&
+        typeof latestReturn === 'object' &&
+        'returnNumber' in latestReturn &&
+        typeof latestReturn.returnNumber === 'string'
+      ) {
+        database
+          .prepare(
+            'UPDATE sale_returns SET return_reference = ? WHERE client_id = ?',
+          )
+          .run(latestReturn.returnNumber, payload.client_id);
+      }
+      if (command.related_entity_uuid && typeof response.status === 'string') {
+        database
+          .prepare('UPDATE sales SET status = ? WHERE client_id = ?')
+          .run(response.status, command.related_entity_uuid);
+      }
+    } else if (command.command_type === 'sale.void') {
+      const payload = JSON.parse(command.payload_json) as {
+        sale_client_id?: string;
+      };
+      if (payload.sale_client_id) {
+        database
+          .prepare('UPDATE sales SET status = ? WHERE client_id = ?')
+          .run('voided', payload.sale_client_id);
+      }
+    } else if (command.command_type === 'stock.receipt') {
+      const receiptMapping = mappings.find(
+        (mapping) => mapping.entity_type === 'stock_receipt',
+      );
+      database
+        .prepare(`
+          UPDATE stock_receipts
+          SET server_id = ?, receipt_reference = ?, status = 'synced'
+          WHERE client_id = ?
+        `)
+        .run(
+          receiptMapping?.server_id ?? null,
+          typeof response.receiptNumber === 'string'
+            ? response.receiptNumber
+            : null,
+          receiptMapping?.client_id ?? command.related_entity_uuid,
+        );
+    }
+    database
+      .prepare(`
+        UPDATE outbox SET state = 'done', server_response = ?,
+          error_reason = NULL, next_attempt_at = NULL
+        WHERE command_id = ?
+      `)
+      .run(JSON.stringify(result), command.command_id);
+    return;
+  }
+
+  const retryable = result.retryable === true;
+  const nextAttempt = retryable
+    ? new Date(
+        Date.now() +
+          Math.min(30000 * 2 ** Math.min(command.attempt_count, 7), 3600000),
+      ).toISOString()
+    : null;
+  database
+    .prepare(`
+      UPDATE outbox SET state = ?, server_response = ?, error_reason = ?,
+        next_attempt_at = ?
+      WHERE command_id = ?
+    `)
+    .run(
+      retryable ? 'queued' : 'conflict',
+      JSON.stringify(result),
+      result.message ?? 'The backend rejected this command.',
+      nextAttempt,
+      command.command_id,
+    );
+}
+
+async function syncOutbox(config: { apiBaseUrl: string; token: string }) {
+  if (!database) throw new Error('Local database is not ready');
+  const now = new Date().toISOString();
+  const commands = database
+    .prepare(`
+      SELECT command_id, command_type, command_version, payload_json,
+             related_entity_uuid, attempt_count
+      FROM outbox
+      WHERE state = 'queued'
+        AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+      ORDER BY local_sequence ASC
+      LIMIT 50
+    `)
+    .all(now) as OutboxCommand[];
+  if (!commands.length) return;
+
+  const markSending = database.prepare(`
+    UPDATE outbox SET state = 'sending', attempt_count = attempt_count + 1
+    WHERE command_id = ? AND state = 'queued'
+  `);
+  for (const command of commands) markSending.run(command.command_id);
+
   try {
-    const response = await fetch(
-      `${config.apiBaseUrl}/desktop-sync/v1/bootstrap`,
+    const response = await requestJson(
+      `${config.apiBaseUrl}/desktop-sync/v1/commands`,
       {
         method: 'POST',
-        headers: { Authorization: `Bearer ${config.token}` },
-        signal: controller.signal,
+        headers: {
+          Authorization: `Bearer ${config.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          commands: commands.map((command) => ({
+            command_id: command.command_id,
+            command_type: command.command_type,
+            command_version: command.command_version,
+            related_entity_uuid: command.related_entity_uuid,
+            payload: JSON.parse(command.payload_json) as unknown,
+          })),
+        }),
       },
+      'Offline changes sync',
     );
-    if (!response.ok) {
-      const message = await response.text();
-      throw new Error(
-        `Server sync failed (${response.status}): ${message.slice(0, 300)}`,
+    if (!Array.isArray(response.results)) {
+      throw new Error('Backend returned an invalid command sync response');
+    }
+    const results = response.results as SyncCommandResult[];
+    const resultById = new Map(
+      results.map((result) => [result.command_id, result]),
+    );
+    for (const command of commands) {
+      const result = resultById.get(command.command_id);
+      if (result) {
+        applyOutboxResult(command, result);
+      } else {
+        applyOutboxResult(command, {
+          command_id: command.command_id,
+          status: 'rejected',
+          retryable: true,
+          message: 'Backend did not return a result for this command.',
+        });
+      }
+    }
+  } catch (error) {
+    const nextAttempt = new Date(Date.now() + 30000).toISOString();
+    database
+      .prepare(`
+        UPDATE outbox SET state = 'queued', error_reason = ?,
+          next_attempt_at = ? WHERE state = 'sending'
+      `)
+      .run(
+        error instanceof Error ? error.message : 'Offline changes sync failed',
+        nextAttempt,
       );
+    throw error;
+  }
+}
+
+let activeSync: Promise<{ connected: boolean; syncedAt: string }> | null = null;
+let nextAutomaticSyncAt = 0;
+let automaticSyncRetryMs = 30_000;
+
+function runSync() {
+  if (activeSync) return activeSync;
+  activeSync = syncBootstrap().finally(() => {
+    activeSync = null;
+  });
+  return activeSync;
+}
+
+function runAutomaticSync() {
+  if (activeSync) return;
+  void runSync()
+    .then(() => {
+      automaticSyncRetryMs = 30_000;
+      nextAutomaticSyncAt = Date.now() + 5 * 60_000;
+    })
+    .catch((error: unknown) => {
+      console.error('Automatic desktop sync failed:', error);
+      nextAutomaticSyncAt = Date.now() + automaticSyncRetryMs;
+      automaticSyncRetryMs = Math.min(automaticSyncRetryMs * 2, 5 * 60_000);
+    });
+}
+
+async function syncBootstrap() {
+  try {
+    const config = readSyncConfig();
+    if (!config)
+      throw new Error('Pair this desktop with the pharmacy server first');
+    if (!net.isOnline()) throw new Error('No internet connection is available');
+
+    await syncOutbox(config);
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20000);
+    try {
+      const response = await fetch(
+        `${config.apiBaseUrl}/desktop-sync/v1/bootstrap`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${config.token}` },
+          signal: controller.signal,
+        },
+      );
+      if (!response.ok) {
+        const message = await response.text();
+        throw new Error(
+          `Server sync failed (${response.status}): ${message.slice(0, 300)}`,
+        );
+      }
+      const snapshot = (await response.json()) as BootstrapSnapshot;
+      if (
+        snapshot.schema_version !== 1 ||
+        !Array.isArray(snapshot.products) ||
+        !Array.isArray(snapshot.variants) ||
+        !Array.isArray(snapshot.units) ||
+        !Array.isArray(snapshot.batches) ||
+        !Array.isArray(snapshot.suppliers) ||
+        !Array.isArray(snapshot.customers) ||
+        !Array.isArray(snapshot.banks)
+      ) {
+        throw new Error('Server returned an unsupported bootstrap response');
+      }
+      applyBootstrap(snapshot);
+      return { connected: true, syncedAt: new Date().toISOString() };
+    } finally {
+      clearTimeout(timeout);
     }
-    const snapshot = (await response.json()) as BootstrapSnapshot;
-    if (
-      snapshot.schema_version !== 1 ||
-      !Array.isArray(snapshot.products) ||
-      !Array.isArray(snapshot.variants) ||
-      !Array.isArray(snapshot.units) ||
-      !Array.isArray(snapshot.batches) ||
-      !Array.isArray(snapshot.suppliers) ||
-      !Array.isArray(snapshot.customers) ||
-      !Array.isArray(snapshot.banks)
-    ) {
-      throw new Error('Server returned an unsupported bootstrap response');
+  } catch (error) {
+    if (database) {
+      database
+        .prepare('UPDATE sync_state SET sync_error = ? WHERE id = 1')
+        .run(error instanceof Error ? error.message : 'Desktop sync failed');
     }
-    applyBootstrap(snapshot);
-    return { connected: true, syncedAt: new Date().toISOString() };
-  } finally {
-    clearTimeout(timeout);
+    throw error;
   }
 }
 
@@ -646,6 +1083,27 @@ async function requestJson(
 app.whenReady().then(() => {
   database = openDatabase();
   createWindow();
+  let wasOnline = net.isOnline();
+  runAutomaticSync();
+  setInterval(() => {
+    if (!database) return;
+    const online = net.isOnline();
+    const reconnected = online && !wasOnline;
+    wasOnline = online;
+    if (!online || activeSync) return;
+    const now = new Date().toISOString();
+    const ready = database
+      .prepare(`
+        SELECT 1 FROM outbox
+        WHERE state = 'queued'
+          AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+        LIMIT 1
+      `)
+      .get(now);
+    if (ready || reconnected || Date.now() >= nextAutomaticSyncAt) {
+      runAutomaticSync();
+    }
+  }, 15000);
 
   // On OS X it's common to re-create a window in the app when the
   // dock icon is clicked and there are no other windows open.
@@ -676,12 +1134,13 @@ ipcMain.handle('desktop:get-status', () => {
   }
   const syncState = database
     .prepare(
-      'SELECT device_uuid, pull_cursor, last_sync_at, account_subject FROM sync_state WHERE id = 1',
+      'SELECT device_uuid, pull_cursor, last_sync_at, sync_error, account_subject FROM sync_state WHERE id = 1',
     )
     .get() as {
     device_uuid: string;
     pull_cursor: string | null;
     last_sync_at: string | null;
+    sync_error: string | null;
     account_subject: string | null;
   };
   const outboxCounts = database
@@ -689,6 +1148,13 @@ ipcMain.handle('desktop:get-status', () => {
       "SELECT SUM(CASE WHEN state IN ('queued','sending') THEN 1 ELSE 0 END) AS pending, SUM(CASE WHEN state = 'conflict' THEN 1 ELSE 0 END) AS conflicts FROM outbox",
     )
     .get() as { pending: number | null; conflicts: number | null };
+  const outboxError = database
+    .prepare(`
+      SELECT error_reason FROM outbox
+      WHERE state IN ('queued', 'conflict') AND error_reason IS NOT NULL
+      ORDER BY local_sequence DESC LIMIT 1
+    `)
+    .get() as { error_reason: string } | undefined;
   const configRows = database
     .prepare('SELECT key, value FROM app_config WHERE key IN (?, ?, ?)')
     .all('api_base_url', 'device_token_encrypted', 'device_role') as Array<{
@@ -703,6 +1169,8 @@ ipcMain.handle('desktop:get-status', () => {
     deviceUuid: syncState.device_uuid,
     pullCursor: syncState.pull_cursor,
     lastSyncAt: syncState.last_sync_at,
+    syncError: syncState.sync_error,
+    outboxError: outboxError?.error_reason ?? null,
     pendingCount: outboxCounts.pending ?? 0,
     conflictCount: outboxCounts.conflicts ?? 0,
     role:
@@ -803,10 +1271,10 @@ ipcMain.handle('desktop:login-and-pair', async (_event, payload: unknown) => {
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `)
     .run(pairedDevice.role);
-  return syncBootstrap();
+  return runSync();
 });
 
-ipcMain.handle('desktop:sync-now', () => syncBootstrap());
+ipcMain.handle('desktop:sync-now', () => runSync());
 
 ipcMain.handle('desktop:forget-device-credentials', () => {
   if (!database) throw new Error('Local database is not ready');
@@ -834,6 +1302,14 @@ function requireOwnerDevice() {
 ipcMain.handle('desktop:search', (_event, query: unknown) => {
   if (!database) throw new Error('Local database is not ready');
   const search = typeof query === 'string' ? query.trim() : '';
+  const displayName = `CASE
+    WHEN NULLIF(trim(p.name), '') IS NOT NULL THEN
+      trim(p.name) || CASE
+        WHEN NULLIF(trim(COALESCE(NULLIF(trim(v.strength), ''), p.strength)), '') IS NULL THEN ''
+        ELSE ' ' || trim(COALESCE(NULLIF(trim(v.strength), ''), p.strength))
+      END
+    ELSE v.name
+  END`;
   const where = search
     ? `AND (
         v.name LIKE ? OR p.name LIKE ? OR v.barcode LIKE ?
@@ -842,6 +1318,8 @@ ipcMain.handle('desktop:search', (_event, query: unknown) => {
           SELECT 1 FROM barcodes b
           WHERE b.variant_client_id = v.client_id AND b.code LIKE ?
         )
+        OR ${displayName} LIKE ?
+        OR REPLACE(LOWER(${displayName}), ' ', '') LIKE REPLACE(LOWER(?), ' ', '')
       )`
     : '';
   const ordering = search
@@ -869,19 +1347,24 @@ ipcMain.handle('desktop:search', (_event, query: unknown) => {
     : 'ORDER BY p.name COLLATE NOCASE, v.name COLLATE NOCASE';
   const term = `%${search}%`;
   const params = search
-    ? [term, term, term, term, term, term, search, `${search}%`, term]
+    ? [
+        term,
+        term,
+        term,
+        term,
+        term,
+        term,
+        term,
+        term,
+        search,
+        `${search}%`,
+        term,
+      ]
     : [];
   const rows = database
     .prepare(`
     SELECT v.client_id,
-           CASE
-             WHEN NULLIF(trim(p.name), '') IS NOT NULL THEN
-               trim(p.name) || CASE
-                 WHEN NULLIF(trim(COALESCE(NULLIF(trim(v.strength), ''), p.strength)), '') IS NULL THEN ''
-                 ELSE ' ' || trim(COALESCE(NULLIF(trim(v.strength), ''), p.strength))
-               END
-             ELSE v.name
-           END AS name,
+           ${displayName} AS name,
            v.barcode, v.stock_quantity,
            v.minimum_price_minor, v.mrp_minor,
            COALESCE(NULLIF(trim(v.strength), ''), p.strength) AS strength,
@@ -914,8 +1397,18 @@ ipcMain.handle('desktop:list-favourites', () => {
         SELECT si.variant_client_id, SUM(si.quantity) AS sold
         FROM sale_items si
         JOIN sales s ON s.client_id = si.sale_client_id
+        JOIN variants available_variant
+          ON available_variant.client_id = si.variant_client_id
         WHERE julianday(s.created_at) >= julianday('now', '-30 days')
           AND s.status <> 'voided'
+          AND available_variant.is_active = 1
+          AND available_variant.stock_quantity > 0
+          AND EXISTS (
+            SELECT 1 FROM variant_units u
+            WHERE u.variant_client_id = available_variant.client_id
+              AND u.is_sellable = 1
+              AND u.price_minor IS NOT NULL
+          )
         GROUP BY si.variant_client_id
         ORDER BY sold DESC
         LIMIT 18
@@ -1169,6 +1662,7 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
     discount_minor?: number;
     bkash_trx_id?: string;
     bank_name?: string;
+    customer_phone?: string;
     customer_client_id?: string;
     customer?: { name: string; phone: string };
     paid_now_minor?: number;
@@ -1177,6 +1671,10 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
   if (!input.items?.length) throw new Error('Add at least one medicine');
   if (!['cash', 'bkash', 'bank', 'due'].includes(input.payment_method)) {
     throw new Error('Choose a payment method');
+  }
+  const optionalCustomerPhone = input.customer_phone?.trim() || null;
+  if (optionalCustomerPhone && optionalCustomerPhone.length > 20) {
+    throw new Error('Customer phone number must be 20 characters or fewer');
   }
 
   const transaction = database.transaction(() => {
@@ -1267,7 +1765,8 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
         item.quantity *
           Math.max(
             0,
-            item.unit_price - (item.minimum_price_minor ?? item.unit_price),
+            item.unit_price -
+              (item.minimum_price_minor ?? 0) * item.qty_in_base,
           ),
       0,
     );
@@ -1291,7 +1790,7 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
 
     let customerId: string | null = null;
     let customerName: string | null = null;
-    let customerPhone: string | null = null;
+    let customerPhone: string | null = optionalCustomerPhone;
     if (input.payment_method === 'due') {
       if (input.customer_client_id) {
         const customer = database!
@@ -1400,10 +1899,11 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
       .prepare(`
       INSERT INTO sales (
         client_id, invoice_reference, status, payment_method,
-        customer_client_id, amount_tendered_minor, change_minor, bkash_trx_id,
+        customer_client_id, amount_tendered_minor, customer_phone_snapshot,
+        change_minor, bkash_trx_id,
         bank_name, gross_total_minor, discount_minor, paid_minor, due_minor,
         created_at
-      ) VALUES (?, ?, 'local_pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, 'local_pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
       .run(
         saleId,
@@ -1411,6 +1911,7 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
         input.payment_method,
         customerId,
         tendered,
+        customerPhone,
         change,
         input.payment_method === 'bkash' ||
           (input.payment_method === 'due' &&
@@ -1438,6 +1939,7 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
         reference_type, reference_client_id, sale_item_client_id, created_at
       ) VALUES (?, ?, ?, 'sale', ?, 'sale', ?, ?, ?)
     `);
+    const saleItemClientIds = new Map<string, string>();
     for (const item of items) {
       const baseQuantity = item.quantity * item.qty_in_base;
       if (!Number.isSafeInteger(baseQuantity)) {
@@ -1480,6 +1982,7 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
         );
       }
       const saleItemId = randomUUID();
+      saleItemClientIds.set(item.variant_id, saleItemId);
       itemInsert.run(
         saleItemId,
         saleId,
@@ -1579,6 +2082,7 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
     const normalizedPayload = {
       ...input,
       items: items.map((item) => ({
+        desktop_item_client_id: saleItemClientIds.get(item.variant_id),
         variant_id: item.variant_id,
         unit_id: item.unit_id,
         unit_name: item.unit_name,
@@ -1587,6 +2091,7 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
         qty_in_base: item.qty_in_base,
       })),
       customer_client_id: customerId,
+      customer_phone: customerPhone,
       discount_minor: discount,
       payment_method: input.payment_method,
     };
@@ -2170,7 +2675,8 @@ ipcMain.handle('desktop:list-sales', () => {
   if (!database) throw new Error('Local database is not ready');
   return database
     .prepare(`
-    SELECT s.*, c.name AS customer_name, c.phone AS customer_phone,
+    SELECT s.*, c.name AS customer_name,
+           coalesce(c.phone, s.customer_phone_snapshot) AS customer_phone,
            COUNT(si.client_id) AS item_count
     FROM sales s
     LEFT JOIN sale_items si ON si.sale_client_id = s.client_id
@@ -2185,9 +2691,117 @@ ipcMain.handle('desktop:list-suppliers', () => {
   if (!database) throw new Error('Local database is not ready');
   return database
     .prepare(
-      'SELECT client_id, name FROM suppliers WHERE is_active = 1 ORDER BY name',
+      'SELECT client_id, name, phone FROM suppliers WHERE is_active = 1 ORDER BY name',
     )
     .all();
+});
+
+ipcMain.handle('desktop:create-supplier', (_event, payload: unknown) => {
+  if (!database) throw new Error('Local database is not ready');
+  requireOwnerDevice();
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('Enter valid supplier details');
+  }
+  const input = payload as { name?: unknown; phone?: unknown };
+  const name = typeof input.name === 'string' ? input.name.trim() : '';
+  const phone =
+    typeof input.phone === 'string' ? input.phone.trim() || null : null;
+  if (!name || name.length > 150) {
+    throw new Error('Supplier name is required and must be 150 characters or fewer');
+  }
+  if (input.phone != null && typeof input.phone !== 'string') {
+    throw new Error('Enter a valid supplier phone number');
+  }
+  if (phone && phone.length > 30) {
+    throw new Error('Supplier phone number must be 30 characters or fewer');
+  }
+
+  const transaction = database.transaction(() => {
+    const existing = database!
+      .prepare('SELECT name FROM suppliers WHERE lower(name) = lower(?)')
+      .get(name) as { name: string } | undefined;
+    if (existing) throw new Error(`Supplier "${existing.name}" already exists`);
+
+    const clientId = randomUUID();
+    const commandId = randomUUID();
+    const now = new Date().toISOString();
+    const sequence =
+      (
+        database!
+          .prepare('SELECT COALESCE(MAX(local_sequence), 0) AS sequence FROM outbox')
+          .get() as { sequence: number }
+      ).sequence + 1;
+    database!
+      .prepare(
+        'INSERT INTO suppliers (client_id, name, phone, is_active) VALUES (?, ?, ?, 1)',
+      )
+      .run(clientId, name, phone);
+    database!
+      .prepare(`
+        INSERT INTO outbox (
+          command_id, command_type, payload_json, local_sequence,
+          related_entity_uuid, state, created_at
+        ) VALUES (?, 'supplier.create', ?, ?, ?, 'queued', ?)
+      `)
+      .run(
+        commandId,
+        JSON.stringify({ client_id: clientId, name, phone }),
+        sequence,
+        clientId,
+        now,
+      );
+    return { client_id: clientId, name, phone };
+  });
+  return transaction();
+});
+
+ipcMain.handle('desktop:deactivate-supplier', (_event, payload: unknown) => {
+  if (!database) throw new Error('Local database is not ready');
+  requireOwnerDevice();
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('Select a saved supplier to remove');
+  }
+  const input = payload as { client_id?: unknown };
+  const clientId =
+    typeof input.client_id === 'string' ? input.client_id.trim() : '';
+  if (!clientId) throw new Error('Select a saved supplier to remove');
+
+  const transaction = database.transaction(() => {
+    const supplier = database!
+      .prepare(
+        'SELECT client_id, name FROM suppliers WHERE client_id = ? AND is_active = 1',
+      )
+      .get(clientId) as { client_id: string; name: string } | undefined;
+    if (!supplier) throw new Error('This supplier is no longer active');
+
+    const commandId = randomUUID();
+    const now = new Date().toISOString();
+    const sequence =
+      (
+        database!
+          .prepare('SELECT COALESCE(MAX(local_sequence), 0) AS sequence FROM outbox')
+          .get() as { sequence: number }
+      ).sequence + 1;
+    database!
+      .prepare('UPDATE suppliers SET is_active = 0 WHERE client_id = ?')
+      .run(clientId);
+    database!
+      .prepare(`
+        INSERT INTO outbox (
+          command_id, command_type, payload_json, local_sequence,
+          related_entity_uuid, state, created_at
+        ) VALUES (?, 'supplier.deactivate', ?, ?, ?, 'queued', ?)
+      `)
+      .run(
+        commandId,
+        JSON.stringify({ client_id: clientId, name: supplier.name }),
+        sequence,
+        clientId,
+        now,
+      );
+    return { deactivated: true };
+  });
+  return transaction();
 });
 
 ipcMain.handle('desktop:get-sale', (_event, saleId: unknown) => {
@@ -2195,7 +2809,8 @@ ipcMain.handle('desktop:get-sale', (_event, saleId: unknown) => {
   if (typeof saleId !== 'string') throw new Error('Invalid sale');
   const sale = database
     .prepare(`
-      SELECT s.*, c.name AS customer_name, c.phone AS customer_phone,
+      SELECT s.*, c.name AS customer_name,
+             coalesce(c.phone, s.customer_phone_snapshot) AS customer_phone,
              c.due_balance_minor AS customer_due_balance_minor
       FROM sales s
       LEFT JOIN customers c ON c.client_id = s.customer_client_id
@@ -2237,6 +2852,7 @@ ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
   const input = payload as {
     source_type?: 'supplier' | 'borrow' | 'uncounted_old';
     source_name?: string;
+    source_phone?: string;
     supplier_invoice_no?: string;
     supplier_name?: string;
     invoice_no?: string;
@@ -2255,6 +2871,7 @@ ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
       expiry_date?: string;
       sell_prices?: Array<{
         unit_id?: string;
+        unit_client_id?: string;
         unit_name?: string;
         qty_in_base?: number;
         price_minor: number;
@@ -2274,8 +2891,15 @@ ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
   }
   const supplierName = input.supplier_name?.trim();
   const sourceName = input.source_name?.trim() || supplierName || null;
+  const sourcePhone = input.source_phone?.trim() || null;
   if (sourceType === 'borrow' && !sourceName) {
     throw new Error('Enter the name of the store that lent this stock');
+  }
+  if (sourcePhone && sourceType !== 'borrow') {
+    throw new Error('A store phone number is only allowed for borrowed stock');
+  }
+  if (sourcePhone && sourcePhone.length > 20) {
+    throw new Error('Store phone number must be 20 characters or fewer');
   }
 
   return database.transaction(() => {
@@ -2290,6 +2914,32 @@ ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
         database!
           .prepare('INSERT INTO suppliers (client_id, name) VALUES (?, ?)')
           .run(supplierId, supplierName);
+        const supplierSequence =
+          (
+            database!
+              .prepare(
+                'SELECT COALESCE(MAX(local_sequence), 0) AS sequence FROM outbox',
+              )
+              .get() as { sequence: number }
+          ).sequence + 1;
+        database!
+          .prepare(`
+            INSERT INTO outbox (
+              command_id, command_type, payload_json, local_sequence,
+              related_entity_uuid, state, created_at
+            ) VALUES (?, 'supplier.create', ?, ?, ?, 'queued', ?)
+          `)
+          .run(
+            randomUUID(),
+            JSON.stringify({
+              client_id: supplierId,
+              name: supplierName,
+              phone: null,
+            }),
+            supplierSequence,
+            supplierId,
+            new Date().toISOString(),
+          );
       }
     }
     const count =
@@ -2321,9 +2971,9 @@ ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
       .prepare(`
       INSERT INTO stock_receipts (
         client_id, receipt_reference, supplier_client_id, supplier_invoice_no,
-        received_at, total_cost_minor, status, source_type, source_name,
+        received_at, total_cost_minor, status, source_type, source_name, source_phone,
         paid_amount_minor, paid_method, note
-      ) VALUES (?, ?, ?, ?, ?, ?, 'local_pending', ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, 'local_pending', ?, ?, ?, ?, ?, ?)
     `)
       .run(
         receiptId,
@@ -2334,12 +2984,14 @@ ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
         total,
         sourceType,
         sourceName,
+        sourcePhone,
         paidAmount,
         input.paid_method ?? null,
         input.note?.trim() || null,
       );
 
     let savedUnitClientId: string | null = null;
+    const batchClientIds: string[] = [];
     for (const item of input.items) {
       if (
         !Number.isSafeInteger(item.quantity) ||
@@ -2410,6 +3062,7 @@ ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
         throw new Error(`Invalid base quantity for ${item.name}`);
       }
       const batchId = randomUUID();
+      batchClientIds.push(batchId);
       database!
         .prepare(`
         INSERT INTO batches (
@@ -2463,7 +3116,8 @@ ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
                   )
                   .get(item.variant_id) as { client_id: string } | undefined)
               : undefined);
-          const unitClientId = unitOfSameSize?.client_id ?? randomUUID();
+          const unitClientId =
+            unitOfSameSize?.client_id ?? price.unit_client_id ?? randomUUID();
           if (unitOfSameSize) {
             database!
               .prepare(
@@ -2564,7 +3218,13 @@ ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
     `)
       .run(
         randomUUID(),
-        JSON.stringify(input),
+        JSON.stringify({
+          ...input,
+          items: input.items.map((item, index) => ({
+            ...item,
+            batch_client_id: batchClientIds[index],
+          })),
+        }),
         nextSequence,
         receiptId,
         new Date().toISOString(),

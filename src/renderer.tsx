@@ -44,7 +44,15 @@ declare global {
       listBanks(): Promise<Array<{ name: string }>>;
       searchCustomers(query: string): Promise<DesktopCustomer[]>;
       collectDue(payload: unknown): Promise<DueCollectionResult>;
-      listSuppliers(): Promise<Array<{ client_id: string; name: string }>>;
+      listSuppliers(): Promise<
+        Array<{ client_id: string; name: string; phone: string | null }>
+      >;
+      createSupplier(payload: unknown): Promise<{
+        client_id: string;
+        name: string;
+        phone: string | null;
+      }>;
+      deactivateSupplier(payload: unknown): Promise<{ deactivated: true }>;
       saveHeld(basket: unknown): Promise<{ client_id: string }>;
       listHeld(): Promise<
         Array<{ client_id: string; basket_json: string; created_at: string }>
@@ -302,6 +310,7 @@ function Counter() {
     'cash',
   );
   const [tendered, setTendered] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
   const [discount, setDiscount] = useState('');
   const [discountType, setDiscountType] = useState<'percentage' | 'flat'>(
     'percentage',
@@ -541,22 +550,50 @@ function Counter() {
     }
     return '';
   })();
-  const discountMinor =
-    discountType === 'percentage'
-      ? Math.min(
-          subtotal,
-          Math.round(
-            (subtotal *
-              (Number.isFinite(parsedDiscount) ? parsedDiscount : 0)) /
-              100,
-          ),
+  const discountMinor = (() => {
+    if (!discount.trim() || !Number.isFinite(parsedDiscount) || parsedDiscount <= 0) {
+      return 0;
+    }
+
+    const weights = basket.map(
+      (line) => (line.unit.price_minor ?? 0) * line.quantity,
+    );
+    const subtotalMinor = weights.reduce((sum, weight) => sum + weight, 0);
+    if (subtotalMinor <= 0) return 0;
+
+    const requestedMinor = discountType === 'percentage'
+      ? Math.round(
+          (subtotalMinor * Math.min(parsedDiscount, 100)) / 100,
         )
-      : Math.min(
-          subtotal,
-          Math.round(
-            (Number.isFinite(parsedDiscount) ? parsedDiscount : 0) * 100,
-          ),
-        );
+      : Math.min(Math.round(parsedDiscount * 100), subtotalMinor);
+    const requestedTaka = Math.round(requestedMinor / 100);
+    const exactShares = weights.map(
+      (weight) => (requestedTaka * weight) / subtotalMinor,
+    );
+    const shares = exactShares.map(Math.floor);
+    const remainder =
+      requestedTaka - shares.reduce((sum, share) => sum + share, 0);
+    const remainderOrder = exactShares
+      .map((share, index) => ({
+        index,
+        fraction: share - shares[index],
+      }))
+      .sort((a, b) => b.fraction - a.fraction);
+    for (let index = 0; index < remainder; index += 1) {
+      shares[remainderOrder[index % remainderOrder.length].index] += 1;
+    }
+
+    return basket.reduce((sum, line, index) => {
+      const minimumTotal =
+        (line.minimum_price_minor ?? 0) *
+        line.unit.qty_in_base *
+        line.quantity;
+      const capacity = Math.floor(
+        Math.max(0, weights[index] - minimumTotal) / 100,
+      );
+      return sum + Math.min(shares[index], capacity) * 100;
+    }, 0);
+  })();
   const total = subtotal - discountMinor;
 
   const tenderedValue = tendered.trim();
@@ -629,6 +666,10 @@ function Counter() {
           payment === 'due' && addingCustomer
             ? { name: newCustomerName.trim(), phone: newCustomerPhone.trim() }
             : undefined,
+        customer_phone:
+          payment === 'due'
+            ? selectedCustomer?.phone ?? newCustomerPhone.trim()
+            : customerPhone.trim(),
         paid_now_minor:
           payment === 'due' && paidNow.trim()
             ? Math.round(Number(paidNow) * 100)
@@ -650,7 +691,10 @@ function Counter() {
         bank_name: bankName,
         trx_id: payment === 'bkash' ? trxId : paidNowTrxId,
         customer_name: selectedCustomer?.name ?? newCustomerName.trim(),
-        customer_phone: selectedCustomer?.phone ?? newCustomerPhone.trim(),
+        customer_phone:
+          payment === 'due'
+            ? selectedCustomer?.phone ?? newCustomerPhone.trim()
+            : customerPhone.trim(),
       });
       setMessage(
         `Sale completed: ${result.invoice_reference} · ${formatMoney(result.total)} · Change ${formatMoney(result.change)}`,
@@ -658,6 +702,7 @@ function Counter() {
       setBasket([]);
       setSelectedBasketId(null);
       setTendered('');
+      setCustomerPhone('');
       setDiscount('');
       setDiscountType('percentage');
       setTrxId('');
@@ -725,6 +770,7 @@ function Counter() {
         paidNowTrxId,
         bankName,
         trxId,
+        customerPhone,
       });
       setBasket([]);
       setSelectedBasketId(null);
@@ -732,6 +778,7 @@ function Counter() {
       setDiscountType('percentage');
       setPayment('cash');
       setTendered('');
+      setCustomerPhone('');
       setSelectedCustomer(null);
       setCustomerQuery('');
       setAddingCustomer(false);
@@ -773,6 +820,7 @@ function Counter() {
             paidNowTrxId?: string;
             bankName?: string;
             trxId?: string;
+            customerPhone?: string;
           };
       const restored = Array.isArray(stored) ? stored : stored.basket;
       if (!restored || !Array.isArray(restored)) {
@@ -812,6 +860,7 @@ function Counter() {
         setPaidNowTrxId(stored.paidNowTrxId ?? '');
         setBankName(stored.bankName ?? '');
         setTrxId(stored.trxId ?? '');
+        setCustomerPhone(stored.customerPhone ?? '');
       }
       setShowHeld(false);
       await refreshHeld();
@@ -924,6 +973,7 @@ function Counter() {
       if (!selectedLine) return;
       if (event.key === 'Delete') {
         event.preventDefault();
+        if (basket.length === 1) setCustomerPhone('');
         setBasket((rows) =>
           rows.filter((line) => line.client_id !== selectedBasketId),
         );
@@ -1297,7 +1347,7 @@ function Counter() {
                     size="sm"
                     variant="secondary"
                     className="basket-stock-in-button"
-                    onClick={() => openStockIn(line)}
+                    onClick={() => openStockIn(line, true)}
                   >
                     Stock in
                   </Button>
@@ -1306,6 +1356,7 @@ function Counter() {
                     type="button"
                     aria-label="Remove item"
                     onClick={() => {
+                      if (basket.length === 1) setCustomerPhone('');
                       setBasket((rows) => rows.filter((row) => row !== line));
                       setSelectedBasketId(null);
                     }}
@@ -1443,6 +1494,19 @@ function Counter() {
                   </button>
                 ))}
               </div>
+              {payment !== 'due' && basket.length > 0 && (
+                <label>
+                  Customer phone (optional)
+                  <input
+                    type="tel"
+                    value={customerPhone}
+                    onChange={(event) => setCustomerPhone(event.target.value)}
+                    maxLength={20}
+                    autoComplete="tel"
+                    placeholder="Phone number"
+                  />
+                </label>
+              )}
               {payment === 'cash' && (
                 <div className="cash-payment-fields">
                   <label>
@@ -1752,6 +1816,7 @@ function Counter() {
             if (stockInAddsToBasket) {
               addLine(updatedMedicine, stockInLine.unit, quantity);
             }
+            void refreshFavourites();
             setMessage(
               stockInAddsToBasket
                 ? `Stock received locally and added to basket: ${receiptReference}`
@@ -1916,6 +1981,12 @@ function SaleReceiptDialog({
                 {receipt.customer_name}
                 {receipt.customer_phone ? ` · ${receipt.customer_phone}` : ''}
               </dd>
+            </div>
+          )}
+          {receipt.payment_method !== 'due' && receipt.customer_phone && (
+            <div>
+              <dt>Customer phone</dt>
+              <dd>{receipt.customer_phone}</dd>
             </div>
           )}
           {receipt.trx_id && (
@@ -2172,9 +2243,15 @@ function CollectDueModal({ onDismiss }: { onDismiss: () => void }) {
 }
 
 function ReturnSaleModal({
+  initialSale,
   onDismiss,
   onComplete,
 }: {
+  initialSale?: {
+    sale: Sale;
+    items: SaleItem[];
+    returns: SaleReturn[];
+  };
   onDismiss: () => void;
   onComplete: (result: {
     return_reference: string;
@@ -2183,16 +2260,18 @@ function ReturnSaleModal({
 }) {
   const [sales, setSales] = useState<Sale[]>([]);
   const [query, setQuery] = useState('');
-  const [selected, setSelected] = useState<{
-    sale: Sale;
-    items: SaleItem[];
-    returns: SaleReturn[];
-  } | null>(null);
+  const [selected, setSelected] = useState(initialSale ?? null);
   const [quantities, setQuantities] = useState<Record<string, string>>({});
-  const [restock, setRestock] = useState<Record<string, boolean>>({});
+  const [restock, setRestock] = useState<Record<string, boolean>>(() =>
+    initialSale
+      ? Object.fromEntries(
+          initialSale.items.map((item) => [item.client_id, true]),
+        )
+      : {},
+  );
   const [refundMethod, setRefundMethod] = useState<
     'cash' | 'bkash' | 'due_adjust'
-  >('cash');
+  >(() => (initialSale?.sale.due_minor ? 'due_adjust' : 'cash'));
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -2712,7 +2791,7 @@ function StockInModal({
                 }}
               >
                 <option value="borrow">Borrow from another store</option>
-                <option value="uncounted_old">Uncounted old stock</option>
+                <option value="uncounted_old">Old stock</option>
               </select>
             </label>
             <label>
@@ -2826,6 +2905,7 @@ function PriceAndStockModal({
             unit_cost: costMinor,
             sell_prices: [
               {
+                unit_client_id: crypto.randomUUID(),
                 unit_name: unitName,
                 qty_in_base: 1,
                 price_minor: sellingMinor,
@@ -2997,9 +3077,15 @@ function ReceiveStock() {
   const [query, setQuery] = useState('');
   const [medicines, setMedicines] = useState<Medicine[]>([]);
   const [suppliers, setSuppliers] = useState<
-    Array<{ client_id: string; name: string }>
+    Array<{ client_id: string; name: string; phone: string | null }>
   >([]);
   const [supplierLoadError, setSupplierLoadError] = useState(false);
+  const [addingSupplier, setAddingSupplier] = useState(false);
+  const [newSupplierName, setNewSupplierName] = useState('');
+  const [newSupplierPhone, setNewSupplierPhone] = useState('');
+  const [savingSupplier, setSavingSupplier] = useState(false);
+  const [removingSupplier, setRemovingSupplier] = useState(false);
+  const [supplierError, setSupplierError] = useState('');
   const [lines, setLines] = useState<ReceiveLine[]>([]);
   const [searching, setSearching] = useState(false);
   const [supplierName, setSupplierName] = useState('');
@@ -3063,6 +3149,71 @@ function ReceiveStock() {
   }, [query]);
 
   const search = (value: string) => setQuery(value);
+
+  const selectedSupplier = suppliers.find(
+    (supplier) =>
+      supplier.name.toLowerCase() === supplierName.trim().toLowerCase(),
+  );
+
+  const addSupplier = async () => {
+    const name = newSupplierName.trim();
+    if (!name) {
+      setSupplierError('Enter the supplier name.');
+      return;
+    }
+    setSavingSupplier(true);
+    setSupplierError('');
+    try {
+      const supplier = await window.pharmacyDesktop.createSupplier({
+        name,
+        phone: newSupplierPhone.trim(),
+      });
+      setSuppliers((current) =>
+        [...current, supplier].sort((a, b) => a.name.localeCompare(b.name)),
+      );
+      setSupplierName(supplier.name);
+      setNewSupplierName('');
+      setNewSupplierPhone('');
+      setAddingSupplier(false);
+    } catch (reason) {
+      setSupplierError(
+        reason instanceof Error ? reason.message : 'Could not add supplier.',
+      );
+    } finally {
+      setSavingSupplier(false);
+    }
+  };
+
+  const removeSupplier = async () => {
+    if (!selectedSupplier) return;
+    if (
+      !window.confirm(
+        `Remove "${selectedSupplier.name}" from the active supplier list? Existing receipts will be kept.`,
+      )
+    ) {
+      return;
+    }
+
+    setRemovingSupplier(true);
+    setSupplierError('');
+    try {
+      await window.pharmacyDesktop.deactivateSupplier({
+        client_id: selectedSupplier.client_id,
+      });
+      setSuppliers((current) =>
+        current.filter(
+          (supplier) => supplier.client_id !== selectedSupplier.client_id,
+        ),
+      );
+      setSupplierName('');
+    } catch (reason) {
+      setSupplierError(
+        reason instanceof Error ? reason.message : 'Could not remove supplier.',
+      );
+    } finally {
+      setRemovingSupplier(false);
+    }
+  };
 
   const add = (medicine: Medicine) => {
     const unit =
@@ -3240,15 +3391,46 @@ function ReceiveStock() {
             description="Supplier and invoice information for this receipt."
           />
           <CardBody className="receive-fields">
-            <label className="supplier-field">
-              Supplier
-              <Input
-                value={supplierName}
-                onChange={(event) => setSupplierName(event.target.value)}
-                placeholder="Search suppliers…"
-                maxLength={150}
-                list="local-suppliers"
-              />
+            <div className="supplier-field">
+              <label htmlFor="receive-supplier">Supplier</label>
+              <div className="supplier-picker-row">
+                <Input
+                  id="receive-supplier"
+                  value={supplierName}
+                  onChange={(event) => {
+                    setSupplierName(event.target.value);
+                    setSupplierError('');
+                  }}
+                  placeholder="Search suppliers…"
+                  maxLength={150}
+                  list="local-suppliers"
+                />
+                <div className="supplier-actions">
+                  {selectedSupplier && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="danger"
+                      disabled={removingSupplier || savingSupplier}
+                      onClick={() => void removeSupplier()}
+                    >
+                      <Trash2 size={14} aria-hidden /> Remove supplier
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      setNewSupplierName(supplierName.trim());
+                      setSupplierError('');
+                      setAddingSupplier(true);
+                    }}
+                  >
+                    <Plus size={14} aria-hidden /> Add supplier
+                  </Button>
+                </div>
+              </div>
               <datalist id="local-suppliers">
                 {suppliers.map((supplier) => (
                   <option key={supplier.client_id} value={supplier.name} />
@@ -3260,7 +3442,69 @@ function ReceiveStock() {
                   enter the supplier name.
                 </small>
               )}
-            </label>
+              {supplierError && !addingSupplier && (
+                <p className="receipt-error" role="alert">
+                  {supplierError}
+                </p>
+              )}
+              {addingSupplier && (
+                <div className="supplier-add-form">
+                  <label>
+                    New supplier name
+                    <Input
+                      value={newSupplierName}
+                      onChange={(event) =>
+                        setNewSupplierName(event.target.value)
+                      }
+                      maxLength={150}
+                      autoFocus
+                    />
+                  </label>
+                  <label>
+                    Phone (optional)
+                    <Input
+                      type="tel"
+                      value={newSupplierPhone}
+                      onChange={(event) =>
+                        setNewSupplierPhone(event.target.value)
+                      }
+                      maxLength={30}
+                      autoComplete="tel"
+                    />
+                  </label>
+                  {supplierError && (
+                    <p className="receipt-error" role="alert">
+                      {supplierError}
+                    </p>
+                  )}
+                  <div className="supplier-add-actions">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      disabled={savingSupplier || !newSupplierName.trim()}
+                      onClick={() => void addSupplier()}
+                    >
+                      {savingSupplier ? 'Adding…' : 'Save supplier'}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={savingSupplier}
+                      onClick={() => {
+                        setAddingSupplier(false);
+                        setSupplierError('');
+                        setNewSupplierName('');
+                        setNewSupplierPhone('');
+                      }}
+                    >
+                      Cancel
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
             <label>
               Supplier invoice no.
               <Input
@@ -3844,6 +4088,12 @@ function Sales() {
                     </dd>
                   </div>
                 )}
+                {!selected.sale.customer_name && selected.sale.customer_phone && (
+                  <div>
+                    <dt>Customer phone</dt>
+                    <dd>{selected.sale.customer_phone}</dd>
+                  </div>
+                )}
                 {selected.sale.due_minor > 0 && (
                   <div className="sale-summary-due">
                     <dt>Still owed</dt>
@@ -3923,6 +4173,7 @@ function Sales() {
         )}
         {returning && (
           <ReturnSaleModal
+            initialSale={selected}
             onDismiss={() => setReturning(false)}
             onComplete={(result) => {
               setReturning(false);
