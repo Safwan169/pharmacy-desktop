@@ -576,12 +576,22 @@ function Counter({ role }: { role: 'owner' | 'cashier' }) {
   };
 
   const basketQuickAddUnits = (line: BasketLine) => {
-    const packUnits = line.units.filter(
-      (unit) =>
-        unit.qty_in_base > 1 &&
-        unit.is_sellable === 1 &&
-        unit.price_minor !== null,
-    );
+    const packUnits = line.units
+      .filter(
+        (unit) =>
+          unit.qty_in_base > 1 &&
+          unit.is_sellable === 1 &&
+          unit.price_minor !== null,
+      )
+      .sort((left, right) => {
+        const leftIsStrip = /^strips?$/i.test(left.name);
+        const rightIsStrip = /^strips?$/i.test(right.name);
+        if (leftIsStrip !== rightIsStrip) return leftIsStrip ? -1 : 1;
+        return (
+          left.qty_in_base - right.qty_in_base ||
+          left.name.localeCompare(right.name)
+        );
+      });
     if (packUnits.length) {
       return packUnits.map((unit) => {
         const baseUnitName =
@@ -1542,6 +1552,12 @@ function Counter({ role }: { role: 'owner' | 'cashier' }) {
                           );
                         }}
                       >
+                        <span
+                          className="basket-quick-add-icon"
+                          aria-hidden="true"
+                        >
+                          +
+                        </span>
                         {label}
                       </button>
                     ))}

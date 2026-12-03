@@ -2594,14 +2594,18 @@ label input:focus {
 }
 
 .basket-quick-add {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
   margin-top: 8px;
 }
 
 .basket-quick-add button {
-  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   min-height: 28px;
   border: 1px solid var(--border);
   border-radius: 999px;
@@ -2611,6 +2615,11 @@ label input:focus {
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
+}
+
+.basket-quick-add-icon {
+  font-size: 15px;
+  line-height: 1;
 }
 
 .basket-quick-add button:hover {
