@@ -2031,6 +2031,7 @@ function Counter({ role }: { role: 'owner' | 'cashier' }) {
               ...priceSetupMedicine,
               stock_quantity:
                 priceSetupMedicine.stock_quantity + result.quantity,
+              minimum_price_minor: result.minimum_price_minor,
               units: [result.unit],
             };
             setMedicines((rows) =>
@@ -3123,9 +3124,15 @@ function PriceAndStockModal({
     quantity: number;
     receiptReference: string;
     unit: Unit;
+    minimum_price_minor: number | null;
   }) => void;
 }) {
   const [sellingPrice, setSellingPrice] = useState('');
+  const [minimumPrice, setMinimumPrice] = useState(
+    item.minimum_price_minor === null
+      ? ''
+      : (item.minimum_price_minor / 100).toFixed(2),
+  );
   const [purchaseCost, setPurchaseCost] = useState('');
   const [quantity, setQuantity] = useState('1');
   const [submitting, setSubmitting] = useState(false);
@@ -3133,20 +3140,24 @@ function PriceAndStockModal({
   const dialogRef = useRef<HTMLDivElement>(null);
   const unitName = baseUnitForDosageForm(item.dosage_form);
   const sellingMinor = Math.round(Number(sellingPrice) * 100);
+  const minimumPriceMinor =
+    minimumPrice.trim() === '' ? null : Math.round(Number(minimumPrice) * 100);
   const costMinor = Math.round(Number(purchaseCost) * 100);
   const belowMinimum =
     sellingPrice.trim() !== '' &&
-    item.minimum_price_minor !== null &&
-    sellingMinor < item.minimum_price_minor;
+    minimumPriceMinor !== null &&
+    sellingMinor < minimumPriceMinor;
   const parsedQuantity = Number(quantity);
   const validMoney = (value: string) =>
     /^\d{1,8}(?:\.\d{1,2})?$/.test(value.trim());
   const valid =
     validMoney(sellingPrice) &&
+    (minimumPrice.trim() === '' || validMoney(minimumPrice)) &&
     validMoney(purchaseCost) &&
     Number.isSafeInteger(parsedQuantity) &&
     parsedQuantity > 0 &&
     Number.isSafeInteger(sellingMinor) &&
+    (minimumPriceMinor === null || Number.isSafeInteger(minimumPriceMinor)) &&
     Number.isSafeInteger(costMinor) &&
     Number.isSafeInteger(costMinor * parsedQuantity) &&
     !belowMinimum;
@@ -3172,6 +3183,7 @@ function PriceAndStockModal({
             quantity: parsedQuantity,
             qty_in_base: 1,
             unit_cost: costMinor,
+            minimum_price_minor: minimumPriceMinor,
             sell_prices: [
               {
                 unit_client_id:
@@ -3194,6 +3206,7 @@ function PriceAndStockModal({
       onSaved({
         quantity: parsedQuantity,
         receiptReference: result.receipt_reference,
+        minimum_price_minor: minimumPriceMinor,
         unit: {
           client_id: result.unit_client_id,
           name: unitName,
@@ -3286,6 +3299,17 @@ function PriceAndStockModal({
                 value={sellingPrice}
                 onChange={(event) => setSellingPrice(event.target.value)}
                 required
+              />
+            </label>
+            <label>
+              Minimum price per base unit (optional)
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                inputMode="decimal"
+                value={minimumPrice}
+                onChange={(event) => setMinimumPrice(event.target.value)}
               />
             </label>
             {belowMinimum && (
