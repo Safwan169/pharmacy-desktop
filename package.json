@@ -1,7 +1,7 @@
 {
   "name": "pharmacy-desktop",
   "productName": "pharmacy-desktop",
-  "version": "1.0.0",
+  "version": "1.0.10",
   "private": true,
   "description": "Offline-first Windows pharmacy desktop application",
   "keywords": [],

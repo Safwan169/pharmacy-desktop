@@ -1010,6 +1010,40 @@ label input:focus {
   border-color: var(--primary);
   outline: 2px solid rgba(13, 148, 136, 0.2);
 }
+.new-medicine-dialog {
+  width: min(560px, 100%);
+  max-height: calc(100vh - 32px);
+  margin: auto;
+  overflow: auto;
+}
+.new-medicine-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 18px 20px 20px;
+}
+.new-medicine-form label {
+  min-width: 0;
+  display: grid;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.new-medicine-form input,
+.new-medicine-form select {
+  width: 100%;
+  min-width: 0;
+  height: 38px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 0 10px;
+  color: var(--foreground);
+  background: var(--surface);
+}
+.new-medicine-form .receipt-error,
+.new-medicine-form .stock-in-actions {
+  grid-column: 1 / -1;
+}
 .stock-in-error {
   margin: 0;
   color: var(--danger);
@@ -1064,6 +1098,16 @@ label input:focus {
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
+}
+.supplier-picker-row select {
+  width: 100%;
+  min-width: 0;
+  height: 38px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 0 10px;
+  color: var(--foreground);
+  background: var(--surface);
 }
 .supplier-actions {
   display: flex;
@@ -1722,6 +1766,7 @@ label input:focus {
 .cash-payment-fields {
   display: grid;
   gap: 8px;
+  margin-top: 12px;
 }
 .cash-quick-amounts {
   display: flex;
@@ -1810,6 +1855,48 @@ label input:focus {
   border-radius: 8px;
   padding: 9px 10px;
   background: var(--background);
+}
+.customer-due-invoices {
+  display: grid;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  background: var(--surface);
+}
+.customer-due-invoices h3,
+.customer-due-invoices p {
+  margin: 0;
+  font-size: 12px;
+}
+.customer-due-invoices h3 {
+  font-weight: 600;
+}
+.customer-due-invoices p,
+.customer-due-invoices small {
+  color: var(--muted);
+}
+.customer-due-invoices ul {
+  display: grid;
+  max-height: 150px;
+  overflow: auto;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.customer-due-invoices li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+  font-size: 12px;
+}
+.customer-due-invoices li span {
+  display: grid;
+  gap: 2px;
 }
 .new-customer-form,
 .due-part-payment {
@@ -1983,6 +2070,9 @@ label input:focus {
 }
 .collect-due-form .customer-options {
   max-height: 220px;
+}
+.sidebar-toggle {
+  margin-bottom: 4px;
 }
 .sale-receipt-dialog {
   position: fixed;
@@ -2254,7 +2344,7 @@ label input:focus {
   padding: 8px;
 }
 
-.app-shell.counter-compact {
+.app-shell.sidebar-is-compact {
   grid-template-columns: 64px 1fr;
 }
 
@@ -2501,6 +2591,31 @@ label input:focus {
 .basket-line-bottom .quantity-control button:disabled {
   cursor: not-allowed;
   opacity: 0.4;
+}
+
+.basket-quick-add {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.basket-quick-add button {
+  width: 100%;
+  min-height: 28px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 10px;
+  color: var(--primary);
+  background: white;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.basket-quick-add button:hover {
+  border-color: var(--primary);
+  background: rgba(13, 148, 136, 0.08);
 }
 
 .basket-stock-warning {
@@ -2841,7 +2956,6 @@ label input:focus {
     height: 64px;
   }
 }
-
 
 @media (max-width: 1100px) {
   body {

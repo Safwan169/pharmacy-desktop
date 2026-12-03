@@ -37,10 +37,14 @@ contextBridge.exposeInMainWorld('pharmacyDesktop', {
   search: (query: string) => ipcRenderer.invoke('desktop:search', query),
   listFavourites: () => ipcRenderer.invoke('desktop:list-favourites'),
   listBanks: () => ipcRenderer.invoke('desktop:list-banks'),
+  listCustomerDueSales: (customerId: string) =>
+    ipcRenderer.invoke('desktop:list-customer-due-sales', customerId),
   searchCustomers: (query: string) =>
     ipcRenderer.invoke('desktop:search-customers', query),
   collectDue: (payload: unknown) =>
     ipcRenderer.invoke('desktop:collect-due', payload),
+  createMedicine: (payload: unknown) =>
+    ipcRenderer.invoke('desktop:create-medicine', payload),
   listSuppliers: () => ipcRenderer.invoke('desktop:list-suppliers'),
   createSupplier: (payload: unknown) =>
     ipcRenderer.invoke('desktop:create-supplier', payload),

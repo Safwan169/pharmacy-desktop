@@ -1,5 +1,7 @@
 import {
   Boxes,
+  ChevronLeft,
+  ChevronRight,
   Cross,
   ReceiptText,
   ShoppingCart,
@@ -23,11 +25,13 @@ export function Sidebar({
   role,
   compact = false,
   onNavigate,
+  onToggleCompact,
 }: {
   current: DesktopScreen;
   role: 'owner' | 'cashier';
   compact?: boolean;
   onNavigate: (screen: DesktopScreen) => void;
+  onToggleCompact: () => void;
 }) {
   const visibleLinks =
     role === 'owner'
@@ -43,6 +47,20 @@ export function Sidebar({
         {!compact && <span>My Pharmacy</span>}
       </div>
       <nav aria-label="Main navigation">
+        <button
+          type="button"
+          className="nav-item sidebar-toggle"
+          title={compact ? 'Expand sidebar' : 'Collapse sidebar'}
+          aria-label={compact ? 'Expand sidebar' : 'Collapse sidebar'}
+          onClick={onToggleCompact}
+        >
+          {compact ? (
+            <ChevronRight size={16} aria-hidden />
+          ) : (
+            <ChevronLeft size={16} aria-hidden />
+          )}
+          {!compact && 'Collapse sidebar'}
+        </button>
         {visibleLinks.map(({ screen, label, icon: Icon }) => {
           const active = screen === current;
           return (

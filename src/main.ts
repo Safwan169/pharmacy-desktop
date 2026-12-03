@@ -11,6 +11,29 @@ if (started) {
 
 let database: Database.Database | null = null;
 
+function roundUpToWholeTakaMinor(amountMinor: number): number {
+  return Math.ceil(amountMinor / 100) * 100;
+}
+
+function allocateProportionally(
+  totalMinor: number,
+  weights: number[],
+): number[] {
+  const sum = weights.reduce((total, weight) => total + weight, 0);
+  if (sum <= 0 || totalMinor <= 0) return weights.map(() => 0);
+  const exact = weights.map((weight) => (totalMinor * weight) / sum);
+  const shares = exact.map(Math.floor);
+  const remainder =
+    totalMinor - shares.reduce((total, share) => total + share, 0);
+  const order = exact
+    .map((value, index) => ({ index, fraction: value - shares[index] }))
+    .sort((a, b) => b.fraction - a.fraction);
+  for (let index = 0; index < remainder; index += 1) {
+    shares[order[index % order.length].index] += 1;
+  }
+  return shares;
+}
+
 function openDatabase() {
   const databasePath = path.join(app.getPath('userData'), 'pharmacy.sqlite');
   const db = new Database(databasePath);
@@ -89,6 +112,7 @@ function openDatabase() {
       variant_client_id TEXT NOT NULL, unit_name TEXT NOT NULL,
       quantity INTEGER NOT NULL, qty_in_base INTEGER NOT NULL,
       unit_price_minor INTEGER NOT NULL, variant_name_snapshot TEXT,
+      line_total_minor INTEGER, discount_minor INTEGER,
       returned_quantity INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS sale_returns (
@@ -104,7 +128,8 @@ function openDatabase() {
     CREATE TABLE IF NOT EXISTS sale_return_items (
       client_id TEXT PRIMARY KEY, return_client_id TEXT NOT NULL,
       sale_item_client_id TEXT NOT NULL, quantity INTEGER NOT NULL,
-      base_quantity INTEGER NOT NULL, restock INTEGER NOT NULL
+      base_quantity INTEGER NOT NULL, restock INTEGER NOT NULL,
+      refund_minor INTEGER
     );
     CREATE TABLE IF NOT EXISTS due_payments (
       client_id TEXT PRIMARY KEY, customer_client_id TEXT NOT NULL,
@@ -158,6 +183,9 @@ function openDatabase() {
   const saleItemColumns = db
     .prepare('PRAGMA table_info(sale_items)')
     .all() as Array<{ name: string }>;
+  const saleReturnItemColumns = db
+    .prepare('PRAGMA table_info(sale_return_items)')
+    .all() as Array<{ name: string }>;
   const movementColumns = db
     .prepare('PRAGMA table_info(stock_movements)')
     .all() as Array<{ name: string }>;
@@ -193,7 +221,9 @@ function openDatabase() {
   if (!salesColumns.some((column) => column.name === 'bank_name')) {
     db.exec('ALTER TABLE sales ADD COLUMN bank_name TEXT');
   }
-  if (!salesColumns.some((column) => column.name === 'customer_phone_snapshot')) {
+  if (
+    !salesColumns.some((column) => column.name === 'customer_phone_snapshot')
+  ) {
     db.exec('ALTER TABLE sales ADD COLUMN customer_phone_snapshot TEXT');
   }
   if (!salesColumns.some((column) => column.name === 'voided_at')) {
@@ -211,6 +241,15 @@ function openDatabase() {
     db.exec(
       'ALTER TABLE sale_items ADD COLUMN returned_quantity INTEGER NOT NULL DEFAULT 0',
     );
+  }
+  if (!saleItemColumns.some((column) => column.name === 'line_total_minor')) {
+    db.exec('ALTER TABLE sale_items ADD COLUMN line_total_minor INTEGER');
+  }
+  if (!saleItemColumns.some((column) => column.name === 'discount_minor')) {
+    db.exec('ALTER TABLE sale_items ADD COLUMN discount_minor INTEGER');
+  }
+  if (!saleReturnItemColumns.some((column) => column.name === 'refund_minor')) {
+    db.exec('ALTER TABLE sale_return_items ADD COLUMN refund_minor INTEGER');
   }
   if (
     !movementColumns.some((column) => column.name === 'sale_item_client_id')
@@ -279,10 +318,7 @@ function openDatabase() {
       | { name: string }
       | undefined;
     if (!supplier) continue;
-    const payload = JSON.parse(command.payload_json) as Record<
-      string,
-      unknown
-    >;
+    const payload = JSON.parse(command.payload_json) as Record<string, unknown>;
     updateSupplierDeactivate.run(
       JSON.stringify({ ...payload, name: supplier.name }),
       command.command_id,
@@ -446,12 +482,24 @@ function readSyncConfig() {
     value: string;
   }>;
   const config = Object.fromEntries(rows.map((row) => [row.key, row.value]));
-  if (!config.api_base_url || !config.device_token_encrypted) return null;
+  const environmentApiBaseUrl = process.env.API_BASE_URL?.trim();
+  const apiBaseUrl = environmentApiBaseUrl
+    ? normalizeApiBaseUrl(environmentApiBaseUrl)
+    : config.api_base_url;
+  if (!apiBaseUrl || !config.device_token_encrypted) return null;
   if (!safeStorage.isEncryptionAvailable()) {
     throw new Error('OS secure storage is unavailable on this device');
   }
+  if (apiBaseUrl !== config.api_base_url) {
+    database
+      .prepare(`
+        INSERT INTO app_config (key, value) VALUES ('api_base_url', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      `)
+      .run(apiBaseUrl);
+  }
   return {
-    apiBaseUrl: config.api_base_url,
+    apiBaseUrl,
     token: safeStorage.decryptString(
       Buffer.from(config.device_token_encrypted, 'base64'),
     ),
@@ -559,21 +607,63 @@ function applyBootstrap(snapshot: BootstrapSnapshot) {
       VALUES (@server_id, @client_id, @name, @is_active)
       ON CONFLICT(client_id) DO UPDATE SET name = excluded.name, is_active = excluded.is_active
     `);
+    const productByServerId = database!.prepare(
+      'SELECT client_id FROM products WHERE server_id = ?',
+    );
+    const variantByServerId = database!.prepare(
+      'SELECT client_id FROM variants WHERE server_id = ?',
+    );
+    const localProductId = database!.prepare(
+      'SELECT client_id FROM products WHERE server_id = ?',
+    );
+    const localVariantId = database!.prepare(
+      'SELECT client_id FROM variants WHERE server_id = ?',
+    );
 
     for (const product of snapshot.products) {
-      insertProduct.run(toSqliteBindings(product));
+      const byServerId = productByServerId.get(product.server_id) as
+        | { client_id: string }
+        | undefined;
+      insertProduct.run({
+        ...toSqliteBindings(product),
+        client_id: byServerId?.client_id ?? product.client_id,
+      });
     }
     const newVariants = new Set<string>();
     for (const variant of snapshot.variants) {
-      const clientId = String(variant.client_id);
+      const byServerId = variantByServerId.get(variant.server_id) as
+        | { client_id: string }
+        | undefined;
+      const clientId = byServerId?.client_id ?? String(variant.client_id);
       if (!existingVariant.get(clientId)) newVariants.add(clientId);
+      const serverProductId =
+        typeof variant.product_client_id === 'string'
+          ? /^server:(\d+)$/.exec(variant.product_client_id)
+          : null;
+      const localProduct = serverProductId
+        ? (localProductId.get(Number(serverProductId[1])) as
+            | { client_id: string }
+            | undefined)
+        : undefined;
       insertVariant.run({
         ...toSqliteBindings(variant),
+        client_id: clientId,
+        product_client_id: localProduct?.client_id ?? variant.product_client_id,
         apply_stock:
           applyServerBalances || !existingVariant.get(clientId) ? 1 : 0,
       });
     }
     for (const unit of snapshot.units) {
+      const serverVariantId =
+        typeof unit.variant_client_id === 'string'
+          ? /^server:(\d+)$/.exec(unit.variant_client_id)
+          : null;
+      const localVariant = serverVariantId
+        ? (localVariantId.get(Number(serverVariantId[1])) as
+            | { client_id: string }
+            | undefined)
+        : undefined;
+      const variantClientId = localVariant?.client_id ?? unit.variant_client_id;
       const byServerId = database!
         .prepare('SELECT client_id FROM variant_units WHERE server_id = ?')
         .get(unit.server_id) as { client_id: string } | undefined;
@@ -587,7 +677,7 @@ function applyBootstrap(snapshot: BootstrapSnapshot) {
           `)
           .run(
             unit.server_id,
-            unit.variant_client_id,
+            variantClientId,
             unit.name,
             unit.qty_in_base,
             unit.price_minor,
@@ -596,12 +686,26 @@ function applyBootstrap(snapshot: BootstrapSnapshot) {
             byServerId.client_id,
           );
       } else {
-        insertUnit.run(toSqliteBindings(unit));
+        insertUnit.run({
+          ...toSqliteBindings(unit),
+          variant_client_id: variantClientId,
+        });
       }
     }
     for (const batch of snapshot.batches) {
       const applyStock =
         applyServerBalances || newVariants.has(String(batch.variant_client_id));
+      const serverVariantId =
+        typeof batch.variant_client_id === 'string'
+          ? /^server:(\d+)$/.exec(batch.variant_client_id)
+          : null;
+      const localVariant = serverVariantId
+        ? (localVariantId.get(Number(serverVariantId[1])) as
+            | { client_id: string }
+            | undefined)
+        : undefined;
+      const variantClientId =
+        localVariant?.client_id ?? batch.variant_client_id;
       const byServerId = database!
         .prepare('SELECT client_id FROM batches WHERE server_id = ?')
         .get(batch.server_id) as { client_id: string } | undefined;
@@ -616,7 +720,7 @@ function applyBootstrap(snapshot: BootstrapSnapshot) {
           `)
           .run(
             batch.server_id,
-            batch.variant_client_id,
+            variantClientId,
             batch.batch_no,
             batch.expiry_date,
             batch.cost_price_minor,
@@ -628,6 +732,7 @@ function applyBootstrap(snapshot: BootstrapSnapshot) {
       } else {
         insertBatch.run({
           ...toSqliteBindings(batch),
+          variant_client_id: variantClientId,
           apply_stock: applyStock ? 1 : 0,
         });
       }
@@ -719,6 +824,8 @@ function applyBootstrap(snapshot: BootstrapSnapshot) {
 function updateSyncedEntity(mapping: SyncedEntityMapping) {
   if (!database || !Number.isSafeInteger(mapping.server_id)) return;
   const updates: Record<string, string> = {
+    product: 'UPDATE products SET server_id = ? WHERE client_id = ?',
+    variant: 'UPDATE variants SET server_id = ? WHERE client_id = ?',
     customer: 'UPDATE customers SET server_id = ? WHERE client_id = ?',
     supplier: 'UPDATE suppliers SET server_id = ? WHERE client_id = ?',
     sale: 'UPDATE sales SET server_id = ? WHERE client_id = ?',
@@ -953,41 +1060,28 @@ async function syncBootstrap() {
 
     await syncOutbox(config);
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 20000);
-    try {
-      const response = await fetch(
-        `${config.apiBaseUrl}/desktop-sync/v1/bootstrap`,
-        {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${config.token}` },
-          signal: controller.signal,
-        },
-      );
-      if (!response.ok) {
-        const message = await response.text();
-        throw new Error(
-          `Server sync failed (${response.status}): ${message.slice(0, 300)}`,
-        );
-      }
-      const snapshot = (await response.json()) as BootstrapSnapshot;
-      if (
-        snapshot.schema_version !== 1 ||
-        !Array.isArray(snapshot.products) ||
-        !Array.isArray(snapshot.variants) ||
-        !Array.isArray(snapshot.units) ||
-        !Array.isArray(snapshot.batches) ||
-        !Array.isArray(snapshot.suppliers) ||
-        !Array.isArray(snapshot.customers) ||
-        !Array.isArray(snapshot.banks)
-      ) {
-        throw new Error('Server returned an unsupported bootstrap response');
-      }
-      applyBootstrap(snapshot);
-      return { connected: true, syncedAt: new Date().toISOString() };
-    } finally {
-      clearTimeout(timeout);
+    const snapshot = await requestJson<BootstrapSnapshot>(
+      `${config.apiBaseUrl}/desktop-sync/v1/bootstrap`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${config.token}` },
+      },
+      'Server sync',
+    );
+    if (
+      snapshot.schema_version !== 1 ||
+      !Array.isArray(snapshot.products) ||
+      !Array.isArray(snapshot.variants) ||
+      !Array.isArray(snapshot.units) ||
+      !Array.isArray(snapshot.batches) ||
+      !Array.isArray(snapshot.suppliers) ||
+      !Array.isArray(snapshot.customers) ||
+      !Array.isArray(snapshot.banks)
+    ) {
+      throw new Error('Server returned an unsupported bootstrap response');
     }
+    applyBootstrap(snapshot);
+    return { connected: true, syncedAt: new Date().toISOString() };
   } catch (error) {
     if (database) {
       database
@@ -996,6 +1090,11 @@ async function syncBootstrap() {
     }
     throw error;
   }
+}
+
+function normalizePhone(value: string | null | undefined) {
+  const phone = (value ?? '').replace(/[^\d+]/g, '');
+  return phone || null;
 }
 
 function normalizeApiBaseUrl(value: string) {
@@ -1007,25 +1106,39 @@ function normalizeApiBaseUrl(value: string) {
     throw new Error('Enter a valid server URL');
   }
   const localHost = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  const octets = url.hostname.split('.').map(Number);
+  const privateIpv4 =
+    octets.length === 4 &&
+    octets.every(
+      (octet) => Number.isInteger(octet) && octet >= 0 && octet <= 255,
+    ) &&
+    (octets[0] === 10 ||
+      (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
+      (octets[0] === 192 && octets[1] === 168));
+  const insecureLanHttp =
+    url.protocol === 'http:' &&
+    process.env.ALLOW_INSECURE_LAN_HTTP === 'true' &&
+    privateIpv4;
   if (
-    (url.protocol !== 'https:' && !(localHost && url.protocol === 'http:')) ||
+    (url.protocol !== 'https:' &&
+      !(url.protocol === 'http:' && (localHost || insecureLanHttp))) ||
     url.username ||
     url.password ||
     url.search ||
     url.hash
   ) {
     throw new Error(
-      'Use an HTTPS server URL (HTTP is allowed only on localhost)',
+      'Use HTTPS, or set ALLOW_INSECURE_LAN_HTTP=true for a private IPv4 HTTP test server',
     );
   }
   return apiBaseUrl;
 }
 
-async function requestJson(
+async function requestJson<T = Record<string, unknown>>(
   url: string,
   init: RequestInit,
   action: string,
-): Promise<Record<string, unknown>> {
+): Promise<T> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 20000);
   try {
@@ -1037,8 +1150,21 @@ async function requestJson(
       if (error instanceof Error && error.name === 'AbortError') {
         throw new Error(`${action} timed out while contacting ${origin}`);
       }
+      const cause =
+        error instanceof Error && 'cause' in error ? error.cause : undefined;
+      const detail =
+        cause instanceof Error
+          ? cause.message
+          : cause !== null &&
+              typeof cause === 'object' &&
+              'code' in cause &&
+              typeof cause.code === 'string'
+            ? cause.code
+            : error instanceof Error && error.message !== 'fetch failed'
+              ? error.message
+              : '';
       throw new Error(
-        `${action} could not reach the backend at ${origin}. Check that the backend is running and the server URL is correct.`,
+        `${action} could not reach the backend at ${origin}${detail ? ` (${detail.slice(0, 180)})` : ''}. Check that the backend is running and the server URL is correct.`,
       );
     }
     const text = await response.text();
@@ -1071,7 +1197,7 @@ async function requestJson(
     ) {
       throw new Error(`${action} returned an invalid response`);
     }
-    return result as Record<string, unknown>;
+    return result as T;
   } finally {
     clearTimeout(timeout);
   }
@@ -1389,6 +1515,208 @@ ipcMain.handle('desktop:search', (_event, query: unknown) => {
   }));
 });
 
+ipcMain.handle('desktop:create-medicine', (_event, payload: unknown) => {
+  if (!database) throw new Error('Local database is not ready');
+  requireOwnerDevice();
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('Enter valid medicine details');
+  }
+  const input = payload as {
+    brand_name?: unknown;
+    manufacturer_name?: unknown;
+    generic_name?: unknown;
+    type?: unknown;
+    dosage_form?: unknown;
+    strength?: unknown;
+    pack_size?: unknown;
+    base_unit?: unknown;
+  };
+  const brandName =
+    typeof input.brand_name === 'string' ? input.brand_name.trim() : '';
+  const manufacturerName =
+    typeof input.manufacturer_name === 'string'
+      ? input.manufacturer_name.trim()
+      : '';
+  const genericName =
+    typeof input.generic_name === 'string'
+      ? input.generic_name.trim() || null
+      : null;
+  const dosageForm =
+    typeof input.dosage_form === 'string' ? input.dosage_form.trim() : '';
+  const strength =
+    typeof input.strength === 'string' ? input.strength.trim() || null : null;
+  const productType = input.type === 'herbal' ? 'herbal' : 'allopathic';
+  const baseUnit =
+    typeof input.base_unit === 'string' ? input.base_unit.trim() : '';
+  const packSize =
+    input.pack_size === '' || input.pack_size == null
+      ? null
+      : Number(input.pack_size);
+  if (!brandName || brandName.length > 255) {
+    throw new Error(
+      'Medicine name is required and must be 255 characters or fewer',
+    );
+  }
+  if (input.generic_name != null && typeof input.generic_name !== 'string') {
+    throw new Error('Enter a valid generic name');
+  }
+  if (genericName && genericName.length > 255) {
+    throw new Error('Generic name must be 255 characters or fewer');
+  }
+  if (
+    input.type != null &&
+    input.type !== 'allopathic' &&
+    input.type !== 'herbal'
+  ) {
+    throw new Error('Choose a valid medicine type');
+  }
+  if (!manufacturerName || manufacturerName.length > 255) {
+    throw new Error(
+      'Manufacturer is required and must be 255 characters or fewer',
+    );
+  }
+  if (!dosageForm || dosageForm.length > 100) {
+    throw new Error(
+      'Dosage form is required and must be 100 characters or fewer',
+    );
+  }
+  if (strength && strength.length > 100) {
+    throw new Error('Strength must be 100 characters or fewer');
+  }
+  if (
+    ![
+      'tablet',
+      'capsule',
+      'vial',
+      'sachet',
+      'bottle',
+      'tube',
+      'piece',
+    ].includes(baseUnit)
+  ) {
+    throw new Error('Choose a valid base unit');
+  }
+  if (
+    packSize !== null &&
+    (!Number.isSafeInteger(packSize) || packSize < 1 || packSize > 100_000)
+  ) {
+    throw new Error('Pack size must be a whole number from 1 to 100000');
+  }
+
+  const productClientId = randomUUID();
+  const variantClientId = randomUUID();
+  const unitClientId = randomUUID();
+  const createdAt = new Date().toISOString();
+  const transaction = database.transaction(() => {
+    const duplicate = database!
+      .prepare(`
+        SELECT v.name FROM variants v
+        JOIN products p ON p.client_id = v.product_client_id
+        WHERE lower(trim(p.name)) = lower(?)
+          AND lower(trim(v.dosage_form)) = lower(?)
+          AND (
+            (v.strength IS NULL AND ? IS NULL) OR
+            lower(trim(v.strength)) = lower(?)
+          )
+          AND v.is_active = 1
+        LIMIT 1
+      `)
+      .get(brandName, dosageForm, strength, strength) as
+      | { name: string }
+      | undefined;
+    if (duplicate) {
+      throw new Error(
+        `${brandName} ${strength ?? ''} ${dosageForm} already exists`,
+      );
+    }
+
+    database!
+      .prepare(`
+        INSERT INTO products (
+          client_id, name, strength, dosage_form, is_active, updated_at
+        ) VALUES (?, ?, ?, ?, 1, ?)
+      `)
+      .run(productClientId, brandName, strength, dosageForm, createdAt);
+    database!
+      .prepare(`
+        INSERT INTO variants (
+          client_id, product_client_id, name, strength, dosage_form,
+          stock_quantity, is_active, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 0, 1, ?)
+      `)
+      .run(
+        variantClientId,
+        productClientId,
+        brandName,
+        strength,
+        dosageForm,
+        createdAt,
+      );
+    database!
+      .prepare(`
+        INSERT INTO variant_units (
+          client_id, variant_client_id, name, qty_in_base, price_minor,
+          is_sellable, is_default
+        ) VALUES (?, ?, ?, 1, NULL, 1, 1)
+      `)
+      .run(unitClientId, variantClientId, baseUnit);
+
+    const sequence =
+      (
+        database!
+          .prepare(
+            'SELECT COALESCE(MAX(local_sequence), 0) AS sequence FROM outbox',
+          )
+          .get() as { sequence: number }
+      ).sequence + 1;
+    database!
+      .prepare(`
+        INSERT INTO outbox (
+          command_id, command_type, payload_json, local_sequence,
+          related_entity_uuid, state, created_at
+        ) VALUES (?, 'variant.create', ?, ?, ?, 'queued', ?)
+      `)
+      .run(
+        randomUUID(),
+        JSON.stringify({
+          product_client_id: productClientId,
+          variant_client_id: variantClientId,
+          brand_name: brandName,
+          manufacturer_name: manufacturerName,
+          generic_name: genericName,
+          type: productType,
+          dosage_form: dosageForm,
+          strength,
+          pack_size: packSize,
+        }),
+        sequence,
+        variantClientId,
+        createdAt,
+      );
+  });
+  transaction();
+  return {
+    client_id: variantClientId,
+    name: `${brandName}${strength ? ` ${strength}` : ''}`,
+    barcode: '',
+    stock_quantity: 0,
+    minimum_price_minor: null,
+    mrp_minor: null,
+    strength: strength ?? '',
+    dosage_form: dosageForm,
+    units: [
+      {
+        client_id: unitClientId,
+        name: baseUnit,
+        qty_in_base: 1,
+        price_minor: null,
+        is_sellable: 1,
+        is_default: 1,
+      },
+    ],
+  };
+});
+
 ipcMain.handle('desktop:list-favourites', () => {
   if (!database) throw new Error('Local database is not ready');
   const rows = database
@@ -1474,6 +1802,33 @@ ipcMain.handle('desktop:search-customers', (_event, query: unknown) => {
     `)
     .all(search, pattern, pattern);
 });
+
+ipcMain.handle(
+  'desktop:list-customer-due-sales',
+  (_event, customerId: unknown) => {
+    if (!database) throw new Error('Local database is not ready');
+    if (typeof customerId !== 'string' || !customerId.trim()) {
+      throw new Error('Select a customer');
+    }
+    return database
+      .prepare(`
+      SELECT s.client_id, s.invoice_reference, s.due_minor, s.created_at,
+             s.status,
+             group_concat(
+               COALESCE(si.variant_name_snapshot, v.name) || ' × ' || si.quantity,
+               ', '
+             ) AS medicines
+      FROM sales s
+      LEFT JOIN sale_items si ON si.sale_client_id = s.client_id
+      LEFT JOIN variants v ON v.client_id = si.variant_client_id
+      WHERE s.customer_client_id = ? AND s.due_minor > 0
+        AND s.status <> 'voided'
+      GROUP BY s.client_id
+      ORDER BY s.created_at ASC, s.client_id ASC
+    `)
+      .all(customerId);
+  },
+);
 
 ipcMain.handle('desktop:collect-due', (_event, payload: unknown) => {
   if (!database) throw new Error('Local database is not ready');
@@ -1678,7 +2033,7 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
   }
 
   const transaction = database.transaction(() => {
-    const seenVariants = new Set<string>();
+    const seenVariantUnits = new Set<string>();
     const items = input.items!.map((item) => {
       if (
         !item.variant_id ||
@@ -1688,10 +2043,11 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
       ) {
         throw new Error('Choose a valid medicine and quantity');
       }
-      if (seenVariants.has(item.variant_id)) {
-        throw new Error('Each medicine can only appear once in the basket');
+      const variantUnitKey = `${item.variant_id}:${item.unit_id}`;
+      if (seenVariantUnits.has(variantUnitKey)) {
+        throw new Error('Each selling unit can only appear once in the basket');
       }
-      seenVariants.add(item.variant_id);
+      seenVariantUnits.add(variantUnitKey);
       const unit = database!
         .prepare(`
           SELECT u.name AS unit_name, u.qty_in_base, u.price_minor,
@@ -1744,38 +2100,34 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
         }
       ).count + 1;
     const reference = `LOCAL-${randomUUID().slice(0, 4).toUpperCase()}-${String(sequence).padStart(5, '0')}`;
-    const subtotal = items.reduce(
-      (sum, item) => sum + item.quantity * item.unit_price,
-      0,
+    const lineTotals = items.map((item) =>
+      roundUpToWholeTakaMinor(item.quantity * item.unit_price),
     );
+    const subtotal = lineTotals.reduce((sum, lineTotal) => sum + lineTotal, 0);
     if (!Number.isSafeInteger(subtotal)) {
       throw new Error('Sale total is outside the supported range');
     }
-    const discount = input.discount_minor ?? 0;
+    const requestedDiscount = input.discount_minor ?? 0;
     if (
-      !Number.isSafeInteger(discount) ||
-      discount < 0 ||
-      discount > subtotal
+      !Number.isSafeInteger(requestedDiscount) ||
+      requestedDiscount < 0 ||
+      requestedDiscount > subtotal ||
+      requestedDiscount % 100 !== 0
     ) {
       throw new Error('Discount must be between zero and the subtotal');
     }
-    const discountLimit = items.reduce(
-      (sum, item) =>
-        sum +
-        item.quantity *
-          Math.max(
-            0,
-            item.unit_price -
-              (item.minimum_price_minor ?? 0) * item.qty_in_base,
-          ),
-      0,
-    );
-    if (!Number.isSafeInteger(discountLimit)) {
-      throw new Error('Discount limit is outside the supported range');
-    }
-    if (discount > discountLimit) {
-      throw new Error('Discount would put a medicine below its minimum price');
-    }
+    const discountShares = allocateProportionally(
+      requestedDiscount / 100,
+      lineTotals,
+    ).map((share) => share * 100);
+    const lineDiscounts = items.map((item, index) => {
+      const minimumTotal =
+        (item.minimum_price_minor ?? 0) * item.qty_in_base * item.quantity;
+      const capacity =
+        Math.floor(Math.max(0, lineTotals[index] - minimumTotal) / 100) * 100;
+      return Math.min(discountShares[index], capacity);
+    });
+    const discount = lineDiscounts.reduce((sum, amount) => sum + amount, 0);
     const gross = subtotal - discount;
     const tendered =
       input.payment_method === 'cash'
@@ -1814,9 +2166,19 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
             'A due sale requires a customer name and phone number',
           );
         }
-        const existing = database!
-          .prepare('SELECT client_id, is_active FROM customers WHERE phone = ?')
-          .get(phone) as { client_id: string; is_active: number } | undefined;
+        const normalizedPhone = normalizePhone(phone)!;
+        const existingCustomers = database!
+          .prepare(
+            'SELECT client_id, phone, is_active FROM customers WHERE phone IS NOT NULL',
+          )
+          .all() as Array<{
+          client_id: string;
+          phone: string;
+          is_active: number;
+        }>;
+        const existing = existingCustomers.find(
+          (customer) => normalizePhone(customer.phone) === normalizedPhone,
+        );
         if (existing?.is_active === 1) {
           throw new Error(
             'This phone number already belongs to a customer. Select that customer.',
@@ -1829,12 +2191,12 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
         }
         customerId = randomUUID();
         customerName = name;
-        customerPhone = phone;
+        customerPhone = normalizedPhone;
         database!
           .prepare(
             'INSERT INTO customers (client_id, name, phone, due_balance_minor, is_active) VALUES (?, ?, ?, 0, 1)',
           )
-          .run(customerId, name, phone);
+          .run(customerId, name, normalizedPhone);
         const customerCommandId = randomUUID();
         const customerSequence =
           (
@@ -1853,7 +2215,11 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
           `)
           .run(
             customerCommandId,
-            JSON.stringify({ client_id: customerId, name, phone }),
+            JSON.stringify({
+              client_id: customerId,
+              name,
+              phone: normalizedPhone,
+            }),
             customerSequence,
             customerId,
             new Date().toISOString(),
@@ -1930,8 +2296,9 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
     const itemInsert = database!.prepare(`
       INSERT INTO sale_items (
         client_id, sale_client_id, variant_client_id, unit_name,
-        quantity, qty_in_base, unit_price_minor, variant_name_snapshot
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        quantity, qty_in_base, unit_price_minor, variant_name_snapshot,
+        line_total_minor, discount_minor
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const movementInsert = database!.prepare(`
       INSERT INTO stock_movements (
@@ -1940,7 +2307,7 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
       ) VALUES (?, ?, ?, 'sale', ?, 'sale', ?, ?, ?)
     `);
     const saleItemClientIds = new Map<string, string>();
-    for (const item of items) {
+    for (const [index, item] of items.entries()) {
       const baseQuantity = item.quantity * item.qty_in_base;
       if (!Number.isSafeInteger(baseQuantity)) {
         throw new Error(`Invalid base quantity for ${item.variant_name}`);
@@ -1982,7 +2349,7 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
         );
       }
       const saleItemId = randomUUID();
-      saleItemClientIds.set(item.variant_id, saleItemId);
+      saleItemClientIds.set(`${item.variant_id}:${item.unit_id}`, saleItemId);
       itemInsert.run(
         saleItemId,
         saleId,
@@ -1992,6 +2359,8 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
         item.qty_in_base,
         item.unit_price,
         item.variant_name,
+        lineTotals[index],
+        lineDiscounts[index],
       );
       let remaining = baseQuantity;
       for (const batch of validBatches) {
@@ -2082,7 +2451,9 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
     const normalizedPayload = {
       ...input,
       items: items.map((item) => ({
-        desktop_item_client_id: saleItemClientIds.get(item.variant_id),
+        desktop_item_client_id: saleItemClientIds.get(
+          `${item.variant_id}:${item.unit_id}`,
+        ),
         variant_id: item.variant_id,
         unit_id: item.unit_id,
         unit_name: item.unit_name,
@@ -2092,7 +2463,7 @@ ipcMain.handle('desktop:checkout', (_event, payload: unknown) => {
       })),
       customer_client_id: customerId,
       customer_phone: customerPhone,
-      discount_minor: discount,
+      discount_minor: requestedDiscount,
       payment_method: input.payment_method,
     };
     database!
@@ -2168,6 +2539,36 @@ ipcMain.handle('desktop:return-sale', (_event, payload: unknown) => {
       throw new Error('This sale cannot be returned again');
     }
 
+    const saleItems = database!
+      .prepare(`
+        SELECT client_id, quantity, unit_price_minor, line_total_minor,
+               discount_minor
+        FROM sale_items
+        WHERE sale_client_id = ?
+        ORDER BY rowid
+      `)
+      .all(input.sale_id) as Array<{
+      client_id: string;
+      quantity: number;
+      unit_price_minor: number;
+      line_total_minor: number | null;
+      discount_minor: number | null;
+    }>;
+    const legacyDiscountShares = allocateProportionally(
+      sale.discount_minor,
+      saleItems.map(
+        (item) =>
+          item.line_total_minor ??
+          roundUpToWholeTakaMinor(item.quantity * item.unit_price_minor),
+      ),
+    );
+    const discountBySaleItem = new Map(
+      saleItems.map((item, index) => [
+        item.client_id,
+        item.discount_minor ?? legacyDiscountShares[index],
+      ]),
+    );
+
     const seenItems = new Set<string>();
     const returnLines = input.items.map((line) => {
       if (
@@ -2186,7 +2587,7 @@ ipcMain.handle('desktop:return-sale', (_event, payload: unknown) => {
         .prepare(`
           SELECT client_id, variant_client_id, variant_name_snapshot,
                  unit_name, quantity, qty_in_base, unit_price_minor,
-                 returned_quantity
+                 line_total_minor, discount_minor, returned_quantity
           FROM sale_items
           WHERE client_id = ? AND sale_client_id = ?
         `)
@@ -2199,6 +2600,8 @@ ipcMain.handle('desktop:return-sale', (_event, payload: unknown) => {
             quantity: number;
             qty_in_base: number;
             unit_price_minor: number;
+            line_total_minor: number | null;
+            discount_minor: number | null;
             returned_quantity: number;
           }
         | undefined;
@@ -2208,7 +2611,9 @@ ipcMain.handle('desktop:return-sale', (_event, payload: unknown) => {
           `Only ${item.quantity - item.returned_quantity} ${item.unit_name} can still be returned`,
         );
       }
-      const lineValue = item.unit_price_minor * line.quantity;
+      const lineValue =
+        item.line_total_minor ??
+        roundUpToWholeTakaMinor(item.unit_price_minor * item.quantity);
       const baseQuantity = line.quantity * item.qty_in_base;
       if (
         !Number.isSafeInteger(lineValue) ||
@@ -2216,11 +2621,22 @@ ipcMain.handle('desktop:return-sale', (_event, payload: unknown) => {
       ) {
         throw new Error('Return quantity is outside the supported range');
       }
-      const saleSubtotal = sale.gross_total_minor + sale.discount_minor;
-      const refund =
-        saleSubtotal > 0
-          ? Math.round((lineValue * sale.gross_total_minor) / saleSubtotal)
-          : 0;
+      const lineDiscount =
+        item.discount_minor ?? discountBySaleItem.get(item.client_id) ?? 0;
+      const lineNet = Math.max(0, lineValue - lineDiscount);
+      const previouslyRefunded = (
+        database!
+          .prepare(`
+            SELECT COALESCE(SUM(refund_minor), 0) AS total
+            FROM sale_return_items
+            WHERE sale_item_client_id = ?
+          `)
+          .get(item.client_id) as { total: number }
+      ).total;
+      const refund = Math.min(
+        Math.max(0, lineNet - previouslyRefunded),
+        Math.ceil((lineNet * line.quantity) / (item.quantity * 100)) * 100,
+      );
       return {
         ...line,
         item,
@@ -2298,8 +2714,8 @@ ipcMain.handle('desktop:return-sale', (_event, payload: unknown) => {
         .prepare(`
           INSERT INTO sale_return_items (
             client_id, return_client_id, sale_item_client_id, quantity,
-            base_quantity, restock
-          ) VALUES (?, ?, ?, ?, ?, ?)
+            base_quantity, restock, refund_minor
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           randomUUID(),
@@ -2308,6 +2724,7 @@ ipcMain.handle('desktop:return-sale', (_event, payload: unknown) => {
           line.quantity,
           line.baseQuantity,
           line.restock ? 1 : 0,
+          line.refund,
         );
       database!
         .prepare(`
@@ -2704,10 +3121,16 @@ ipcMain.handle('desktop:create-supplier', (_event, payload: unknown) => {
   }
   const input = payload as { name?: unknown; phone?: unknown };
   const name = typeof input.name === 'string' ? input.name.trim() : '';
-  const phone =
-    typeof input.phone === 'string' ? input.phone.trim() || null : null;
+  if (input.phone != null && typeof input.phone !== 'string') {
+    throw new Error('Enter a valid supplier phone number');
+  }
+  const phone = normalizePhone(
+    typeof input.phone === 'string' ? input.phone.trim() : null,
+  );
   if (!name || name.length > 150) {
-    throw new Error('Supplier name is required and must be 150 characters or fewer');
+    throw new Error(
+      'Supplier name is required and must be 150 characters or fewer',
+    );
   }
   if (input.phone != null && typeof input.phone !== 'string') {
     throw new Error('Enter a valid supplier phone number');
@@ -2721,6 +3144,17 @@ ipcMain.handle('desktop:create-supplier', (_event, payload: unknown) => {
       .prepare('SELECT name FROM suppliers WHERE lower(name) = lower(?)')
       .get(name) as { name: string } | undefined;
     if (existing) throw new Error(`Supplier "${existing.name}" already exists`);
+    if (phone) {
+      const phoneOwners = database!
+        .prepare('SELECT name, phone FROM suppliers WHERE phone IS NOT NULL')
+        .all() as Array<{ name: string; phone: string }>;
+      const phoneOwner = phoneOwners.find(
+        (supplier) => normalizePhone(supplier.phone) === phone,
+      );
+      if (phoneOwner) {
+        throw new Error(`${phoneOwner.name} already has that phone number.`);
+      }
+    }
 
     const clientId = randomUUID();
     const commandId = randomUUID();
@@ -2728,7 +3162,9 @@ ipcMain.handle('desktop:create-supplier', (_event, payload: unknown) => {
     const sequence =
       (
         database!
-          .prepare('SELECT COALESCE(MAX(local_sequence), 0) AS sequence FROM outbox')
+          .prepare(
+            'SELECT COALESCE(MAX(local_sequence), 0) AS sequence FROM outbox',
+          )
           .get() as { sequence: number }
       ).sequence + 1;
     database!
@@ -2779,7 +3215,9 @@ ipcMain.handle('desktop:deactivate-supplier', (_event, payload: unknown) => {
     const sequence =
       (
         database!
-          .prepare('SELECT COALESCE(MAX(local_sequence), 0) AS sequence FROM outbox')
+          .prepare(
+            'SELECT COALESCE(MAX(local_sequence), 0) AS sequence FROM outbox',
+          )
           .get() as { sequence: number }
       ).sequence + 1;
     database!
@@ -2853,6 +3291,7 @@ ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
     source_type?: 'supplier' | 'borrow' | 'uncounted_old';
     source_name?: string;
     source_phone?: string;
+    supplier_client_id?: string;
     supplier_invoice_no?: string;
     supplier_name?: string;
     invoice_no?: string;
@@ -2905,7 +3344,15 @@ ipcMain.handle('desktop:receive-stock', (_event, payload: unknown) => {
   return database.transaction(() => {
     const receiptId = randomUUID();
     let supplierId: string | null = null;
-    if (sourceType === 'supplier' && supplierName) {
+    if (sourceType === 'supplier' && input.supplier_client_id) {
+      const selectedSupplier = database!
+        .prepare(
+          'SELECT client_id FROM suppliers WHERE client_id = ? AND is_active = 1',
+        )
+        .get(input.supplier_client_id) as { client_id: string } | undefined;
+      if (!selectedSupplier) throw new Error('Select an active supplier');
+      supplierId = selectedSupplier.client_id;
+    } else if (sourceType === 'supplier' && supplierName) {
       const existingSupplier = database!
         .prepare('SELECT client_id FROM suppliers WHERE lower(name) = lower(?)')
         .get(supplierName) as { client_id: string } | undefined;
