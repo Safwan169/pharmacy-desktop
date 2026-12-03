@@ -271,6 +271,21 @@ const expiryDateFromMonth = (month: string) => {
 const hasDesktopBridge = () =>
   typeof window !== 'undefined' && Boolean(window.pharmacyDesktop);
 
+const DOSAGE_FORMS = [
+  'Tablet',
+  'Capsule',
+  'Syrup',
+  'Suspension',
+  'Injection',
+  'Drops',
+  'Cream',
+  'Ointment',
+  'Gel',
+  'Sachet',
+  'Inhaler',
+  'Powder',
+];
+
 function baseUnitForDosageForm(dosageForm: string): string {
   const form = dosageForm.toLowerCase();
   if (form.includes('tablet')) return 'tablet';
@@ -1178,16 +1193,16 @@ function Counter({ role }: { role: 'owner' | 'cashier' }) {
                             : `Set price and receive stock for ${medicine.name}`
                         }
                         title={
-                          rowUnit
+                          rowUnit && canChooseUnit(rowUnit)
                             ? `Add using ${rowUnit.name}`
                             : 'Set price and receive stock'
                         }
-                        disabled={
-                          rowUnit !== undefined && !canChooseUnit(rowUnit)
-                        }
                         onClick={() => {
-                          if (rowUnit) chooseMedicine(medicine, rowUnit);
-                          else setPriceSetupMedicine(medicine);
+                          if (rowUnit && canChooseUnit(rowUnit)) {
+                            chooseMedicine(medicine, rowUnit);
+                          } else {
+                            setPriceSetupMedicine(medicine);
+                          }
                         }}
                       >
                         <div>
@@ -1208,82 +1223,42 @@ function Counter({ role }: { role: 'owner' | 'cashier' }) {
                             : 'Out of stock'}
                         </span>
                       </button>
-                      {medicine.stock_quantity <= 0 &&
-                      medicine.units.length > 0 ? (
-                        <div className="out-of-stock-unit">
-                          {medicine.units.length > 1 ? (
-                            <select
-                              aria-label={`Select unit for ${medicine.name}`}
-                              value={selectedUnit?.client_id ?? ''}
-                              onChange={(event) => {
-                                const unitIndex = medicine.units.findIndex(
-                                  (unit) =>
-                                    unit.client_id === event.target.value,
-                                );
-                                if (unitIndex >= 0) {
-                                  setSelectedMedicineId(medicine.client_id);
-                                  setSelectedUnitIndex(unitIndex);
-                                }
-                              }}
-                            >
-                              {medicine.units.map((unit) => (
-                                <option
-                                  key={unit.client_id}
-                                  value={unit.client_id}
-                                >
-                                  {unit.name}
-                                  {unit.qty_in_base > 1
-                                    ? ` ×${unit.qty_in_base}`
-                                    : ''}{' '}
-                                  {formatMoney(unit.price_minor)}
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
-                            <span>
-                              {medicine.units[0].name}
-                              {medicine.units[0].qty_in_base > 1
-                                ? ` ×${medicine.units[0].qty_in_base}`
-                                : ''}{' '}
-                              {formatMoney(medicine.units[0].price_minor)}
-                            </span>
-                          )}
-                        </div>
-                      ) : (
-                        <div className="unit-chips">
-                          {medicine.units.map((unit, index) => (
-                            <button
-                              type="button"
-                              className={[
-                                'unit-chip',
-                                unit.is_default ? 'default' : '',
-                                selectedMedicineId === medicine.client_id &&
-                                selectedUnitIndex === index
-                                  ? 'selected'
-                                  : '',
-                              ]
-                                .filter(Boolean)
-                                .join(' ')}
-                              key={unit.client_id}
-                              disabled={!canChooseUnit(unit)}
-                              onClick={() => {
-                                setSelectedMedicineId(medicine.client_id);
-                                setSelectedUnitIndex(index);
+                      <div className="unit-chips">
+                        {medicine.units.map((unit, index) => (
+                          <button
+                            type="button"
+                            className={[
+                              'unit-chip',
+                              unit.is_default ? 'default' : '',
+                              selectedMedicineId === medicine.client_id &&
+                              selectedUnitIndex === index
+                                ? 'selected'
+                                : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' ')}
+                            key={unit.client_id}
+                            onClick={() => {
+                              setSelectedMedicineId(medicine.client_id);
+                              setSelectedUnitIndex(index);
+                              if (canChooseUnit(unit)) {
                                 chooseMedicine(medicine, unit);
-                              }}
-                            >
-                              {unit.name}
-                              {unit.qty_in_base > 1 && (
-                                <span> ×{unit.qty_in_base}</span>
-                              )}{' '}
-                              {formatMoney(unit.price_minor)}
-                            </button>
-                          ))}
-                          {medicine.units.length === 0 && (
-                            <Badge tone="warning">No price set</Badge>
-                          )}
-                        </div>
-                      )}
+                              } else {
+                                setPriceSetupMedicine(medicine);
+                              }
+                            }}
+                          >
+                            {unit.name}
+                            {unit.qty_in_base > 1 && (
+                              <span> ×{unit.qty_in_base}</span>
+                            )}{' '}
+                            {formatMoney(unit.price_minor)}
+                          </button>
+                        ))}
+                        {medicine.units.length === 0 && (
+                          <Badge tone="warning">No price set</Badge>
+                        )}
+                      </div>
                     </article>
                   );
                 })}
@@ -3486,10 +3461,16 @@ function NewMedicineModal({
             <Input
               value={dosageForm}
               onChange={(event) => setDosageForm(event.target.value)}
+              list="desktop-dosage-form-options"
               maxLength={100}
               placeholder="Tablet, Syrup, Injection…"
               required
             />
+            <datalist id="desktop-dosage-form-options">
+              {DOSAGE_FORMS.map((form) => (
+                <option key={form} value={form} />
+              ))}
+            </datalist>
           </label>
           <label>
             Strength (optional)
